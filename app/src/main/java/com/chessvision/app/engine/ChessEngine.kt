@@ -53,6 +53,7 @@ class ChessEngine(
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
     private val commandMutex = Mutex()
+    private val processLock = Any()
     private val writeLock = Any()
 
     @Volatile
@@ -68,10 +69,19 @@ class ChessEngine(
     private var configuredThreads: Int = DEFAULT_THREADS
 
     @Volatile
+    private var appliedThreads: Int = STOCKFISH_DEFAULT_THREADS
+
+    @Volatile
     private var configuredMultiPv: Int = DEFAULT_MULTI_PV
 
     @Volatile
     private var appliedMultiPv: Int = DEFAULT_MULTI_PV
+
+    @Volatile
+    private var configuredHashMb: Int = DEFAULT_HASH_MB
+
+    @Volatile
+    private var appliedHashMb: Int = STOCKFISH_DEFAULT_HASH_MB
 
     /**
      * Starts the Stockfish process and completes the UCI handshake (`uci` -> `uciok`, `isready` -> `readyok`).
@@ -79,14 +89,25 @@ class ChessEngine(
     suspend fun initialize(
         threads: Int = configuredThreads,
         timeoutMs: Long = DEFAULT_INIT_TIMEOUT_MS,
-        multiPv: Int = configuredMultiPv
+        multiPv: Int = configuredMultiPv,
+        hashMb: Int = configuredHashMb
     ): Result<Unit> =
         withContext(ioDispatcher) {
             val safeThreads = threads.coerceIn(1, MAX_THREADS)
             val safeMultiPv = multiPv.coerceIn(1, MAX_MULTI_PV)
+            val safeHashMb = hashMb.coerceIn(MIN_HASH_MB, MAX_HASH_MB)
             commandMutex.withLock {
                 if (_status.value == EngineStatus.READY && isProcessAlive()) {
-                    if (configuredThreads != safeThreads) {
+                    configuredHashMb = safeHashMb
+                    if (appliedHashMb != safeHashMb) {
+                        runCatching {
+                            withTimeout(DEFAULT_READY_TIMEOUT_MS) {
+                                applyHashOptionLocked(safeHashMb)
+                            }
+                        }
+                    }
+                    configuredThreads = safeThreads
+                    if (appliedThreads != safeThreads) {
                         runCatching {
                             withTimeout(DEFAULT_READY_TIMEOUT_MS) {
                                 applyThreadsOptionLocked(safeThreads)
@@ -128,12 +149,18 @@ class ChessEngine(
                         sendLine("uci")
                         readUntilPrefix("uciok")
 
-                        if (safeThreads > 1) {
+                        sendLine("setoption name Hash value $safeHashMb")
+                        appliedHashMb = safeHashMb
+                        configuredHashMb = safeHashMb
+
+                        if (safeThreads != STOCKFISH_DEFAULT_THREADS) {
                             sendLine("setoption name Threads value $safeThreads")
-                            configuredThreads = safeThreads
+                            appliedThreads = safeThreads
                         } else {
-                            configuredThreads = 1
+                            appliedThreads = STOCKFISH_DEFAULT_THREADS
                         }
+                        configuredThreads = safeThreads
+
                         if (safeMultiPv != DEFAULT_MULTI_PV) {
                             sendLine("setoption name MultiPV value $safeMultiPv")
                             appliedMultiPv = safeMultiPv
@@ -141,6 +168,7 @@ class ChessEngine(
                             appliedMultiPv = DEFAULT_MULTI_PV
                         }
                         configuredMultiPv = safeMultiPv
+
                         sendLine("isready")
                         readUntilPrefix("readyok")
                     }
@@ -165,11 +193,11 @@ class ChessEngine(
     suspend fun configureThreads(threads: Int): Result<Unit> = withContext(ioDispatcher) {
         val safeThreads = threads.coerceIn(1, MAX_THREADS)
         commandMutex.withLock {
+            configuredThreads = safeThreads
             if (!isProcessAlive() || _status.value != EngineStatus.READY) {
-                configuredThreads = safeThreads
                 return@withLock Result.success(Unit)
             }
-            if (configuredThreads == safeThreads) {
+            if (appliedThreads == safeThreads) {
                 return@withLock Result.success(Unit)
             }
             runCatching {
@@ -222,14 +250,16 @@ class ChessEngine(
         }
 
     /**
-     * Runs a UCI position analysis for a pre-validated [position] up to [depth].
+     * Runs a UCI position analysis for a pre-validated [position] up to [depth] or [moveTimeMs].
      */
     suspend fun analyze(
         position: FenPosition,
         depth: Int = DEFAULT_ANALYSIS_DEPTH,
         timeoutMs: Long = DEFAULT_ANALYSIS_TIMEOUT_MS,
-        multiPv: Int = configuredMultiPv
-    ): Result<EngineAnalysis> = analyze(position.value, depth, timeoutMs, multiPv)
+        multiPv: Int = configuredMultiPv,
+        moveTimeMs: Long? = DEFAULT_ANALYSIS_MOVETIME_MS,
+        onProgress: ((candidates: List<MoveCandidate>, depth: Int) -> Unit)? = null
+    ): Result<EngineAnalysis> = analyze(position.value, depth, timeoutMs, multiPv, moveTimeMs, onProgress)
 
     /**
      * Runs a UCI position analysis for a [RecognitionResult] after verifying plausibility and
@@ -240,7 +270,9 @@ class ChessEngine(
         depth: Int = DEFAULT_ANALYSIS_DEPTH,
         timeoutMs: Long = DEFAULT_ANALYSIS_TIMEOUT_MS,
         allowUnreliable: Boolean = false,
-        multiPv: Int = configuredMultiPv
+        multiPv: Int = configuredMultiPv,
+        moveTimeMs: Long? = DEFAULT_ANALYSIS_MOVETIME_MS,
+        onProgress: ((candidates: List<MoveCandidate>, depth: Int) -> Unit)? = null
     ): Result<EngineAnalysis> {
         if (!recognition.plausible) {
             return Result.failure(
@@ -256,17 +288,21 @@ class ChessEngine(
                 )
             )
         }
-        return analyze(recognition.fen.value, depth, timeoutMs, multiPv)
+        return analyze(recognition.fen.value, depth, timeoutMs, multiPv, moveTimeMs, onProgress)
     }
 
     /**
-     * Runs a UCI position analysis for a validated playable [fen] up to [depth].
+     * Runs a UCI position analysis for a validated playable [fen] up to [depth] or [moveTimeMs].
+     * When [onProgress] is provided, it is invoked each time depth strictly increases and all
+     * `1..multiPv` exact PV lines for that depth are complete.
      */
     suspend fun analyze(
         fen: String,
         depth: Int = DEFAULT_ANALYSIS_DEPTH,
         timeoutMs: Long = DEFAULT_ANALYSIS_TIMEOUT_MS,
-        multiPv: Int = configuredMultiPv
+        multiPv: Int = configuredMultiPv,
+        moveTimeMs: Long? = DEFAULT_ANALYSIS_MOVETIME_MS,
+        onProgress: ((candidates: List<MoveCandidate>, depth: Int) -> Unit)? = null
     ): Result<EngineAnalysis> = withContext(ioDispatcher) {
         val position = try {
             FenPosition.parsePlayable(fen)
@@ -286,6 +322,12 @@ class ChessEngine(
             )
         }
 
+        if (moveTimeMs != null && moveTimeMs <= 0L) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Move time must be positive, got $moveTimeMs.")
+            )
+        }
+
         commandMutex.withLock {
             if (!isProcessAlive() || _status.value != EngineStatus.READY) {
                 return@withContext Result.failure(
@@ -293,6 +335,7 @@ class ChessEngine(
                 )
             }
 
+            val stopSent = AtomicBoolean(false)
             try {
                 if (appliedMultiPv != multiPv) {
                     withTimeout(DEFAULT_READY_TIMEOUT_MS) {
@@ -309,7 +352,7 @@ class ChessEngine(
                             awaitCancellation()
                         } finally {
                             if (!searchFinished.get() && isProcessAlive()) {
-                                runCatching { sendLine("stop") }
+                                runCatching { sendStopOnce(stopSent) }
                             }
                         }
                     }
@@ -317,7 +360,7 @@ class ChessEngine(
                         delay(timeoutMs)
                         timedOut = true
                         if (isProcessAlive()) {
-                            runCatching { sendLine("stop") }
+                            runCatching { sendStopOnce(stopSent) }
                             delay(STOP_GRACE_MS)
                             if (isProcessAlive()) {
                                 // Force-unblock stalled stdout read if engine ignores stop.
@@ -329,13 +372,20 @@ class ChessEngine(
                     try {
                         ensureActive()
                         sendLine("position fen ${position.value}")
-                        sendLine("go depth $depth")
+                        val goCommand = if (moveTimeMs != null) {
+                            "go depth $depth movetime $moveTimeMs"
+                        } else {
+                            "go depth $depth"
+                        }
+                        sendLine(goCommand)
 
                         var latestDepth = 0
                         var latestScore: EvaluationScore? = null
                         var latestPv: List<String> = emptyList()
                         val infosByDepth = sortedMapOf<Int, MutableMap<Int, UciInfo>>()
+                        val exactInfosByDepth = mutableMapOf<Int, MutableMap<Int, UciInfo>>()
                         var maxMultiPvSeen = 0
+                        var lastProgressDepth = 0
 
                         val currentReader = reader ?: throw IOException("Engine reader is closed.")
                         while (true) {
@@ -354,6 +404,8 @@ class ChessEngine(
                                 }
                             )
 
+                            ensureActive()
+
                             UciOutputParser.parseInfo(line)?.let { info ->
                                 if (info.depth >= latestDepth && info.multipv == 1) {
                                     latestDepth = info.depth
@@ -365,6 +417,18 @@ class ChessEngine(
                                     depthMap[info.multipv] = info
                                     if (info.multipv > maxMultiPvSeen) {
                                         maxMultiPvSeen = info.multipv
+                                    }
+
+                                    if (!info.isBound) {
+                                        val exactMap = exactInfosByDepth.getOrPut(info.depth) { sortedMapOf() }
+                                        exactMap[info.multipv] = info
+                                        if (onProgress != null && info.depth > lastProgressDepth) {
+                                            val completeCandidates = buildCompleteDepthCandidates(exactMap, multiPv)
+                                            if (completeCandidates != null) {
+                                                lastProgressDepth = info.depth
+                                                onProgress.invoke(completeCandidates, info.depth)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -408,15 +472,24 @@ class ChessEngine(
             } catch (ce: CancellationException) {
                 withContext(NonCancellable) {
                     if (isProcessAlive()) {
-                        runCatching { sendLine("stop") }
-                        // Verify stdout is cleanly synchronized before releasing commandMutex.
-                        val drained = runCatching {
-                            withTimeout(STOP_GRACE_MS) {
+                        val drained = AtomicBoolean(false)
+                        val drainWatchdog = launch {
+                            delay(STOP_GRACE_MS)
+                            if (!drained.get() && isProcessAlive()) {
+                                cleanupProcessLocked()
+                            }
+                        }
+                        try {
+                            runCatching {
+                                sendStopOnce(stopSent)
                                 sendLine("isready")
                                 readUntilPrefix("readyok")
+                                drained.set(true)
                             }
-                        }.isSuccess
-                        if (!drained) {
+                        } finally {
+                            drainWatchdog.cancel()
+                        }
+                        if (!drained.get()) {
                             cleanupProcessLocked()
                             _status.value = EngineStatus.OFFLINE
                         }
@@ -452,10 +525,19 @@ class ChessEngine(
         _status.value = EngineStatus.OFFLINE
     }
 
+    private fun applyHashOptionLocked(hashMb: Int) {
+        sendLine("setoption name Hash value $hashMb")
+        sendLine("isready")
+        readUntilPrefix("readyok")
+        appliedHashMb = hashMb
+        configuredHashMb = hashMb
+    }
+
     private fun applyThreadsOptionLocked(threads: Int) {
         sendLine("setoption name Threads value $threads")
         sendLine("isready")
         readUntilPrefix("readyok")
+        appliedThreads = threads
         configuredThreads = threads
     }
 
@@ -464,6 +546,39 @@ class ChessEngine(
         sendLine("isready")
         readUntilPrefix("readyok")
         appliedMultiPv = multiPv
+    }
+
+    private fun buildCompleteDepthCandidates(
+        depthMap: Map<Int, UciInfo>,
+        requestedMultiPv: Int
+    ): List<MoveCandidate>? {
+        if (depthMap.size < requestedMultiPv) return null
+        val selectedInfos = LinkedHashMap<String, UciInfo>(requestedMultiPv)
+        for (pvIdx in 1..requestedMultiPv) {
+            val info = depthMap[pvIdx] ?: return null
+            val firstMove = info.pv.firstOrNull() ?: return null
+            selectedInfos.putIfAbsent(firstMove, info)
+        }
+        val parsedEntries = selectedInfos.values.mapNotNull { info ->
+            val uci = info.pv.firstOrNull() ?: return@mapNotNull null
+            val parsedMove = UciMove.parse(uci) ?: return@mapNotNull null
+            parsedMove to info
+        }
+        if (parsedEntries.size < requestedMultiPv) return null
+
+        val percentages = CandidateProbabilityCalculator.computePercentages(
+            parsedEntries.map { it.second.score }
+        )
+        return parsedEntries.mapIndexed { index, (move, info) ->
+            MoveCandidate(
+                move = move,
+                score = info.score,
+                depth = info.depth,
+                pv = info.pv,
+                percentage = percentages[index],
+                multipv = info.multipv
+            )
+        }
     }
 
     private fun buildCandidates(
@@ -542,6 +657,17 @@ class ChessEngine(
 
     private fun isProcessAlive(): Boolean = process?.isAlive == true
 
+    private fun sendStopOnce(stopSent: AtomicBoolean) {
+        synchronized(writeLock) {
+            if (stopSent.compareAndSet(false, true) && isProcessAlive()) {
+                val out = writer ?: return
+                out.write("stop")
+                out.newLine()
+                out.flush()
+            }
+        }
+    }
+
     private fun sendLine(command: String) {
         synchronized(writeLock) {
             val out = writer ?: throw IOException("Engine writer is not available.")
@@ -565,34 +691,46 @@ class ChessEngine(
     }
 
     private fun cleanupProcessLocked() {
-        val proc = process
-        if (proc != null && proc.isAlive) {
-            runCatching { sendLine("quit") }
-            val exited = runCatching { proc.waitFor(500, TimeUnit.MILLISECONDS) }.getOrDefault(false)
-            if (!exited) {
-                proc.destroyForcibly()
+        synchronized(processLock) {
+            val proc = process
+            if (proc != null && proc.isAlive) {
+                runCatching { sendLine("quit") }
+                val exited = runCatching { proc.waitFor(500, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+                if (!exited) {
+                    proc.destroyForcibly()
+                }
             }
+            synchronized(writeLock) {
+                runCatching { writer?.close() }
+                writer = null
+            }
+            runCatching { reader?.close() }
+            reader = null
+            process = null
+            appliedThreads = STOCKFISH_DEFAULT_THREADS
+            appliedMultiPv = DEFAULT_MULTI_PV
+            appliedHashMb = STOCKFISH_DEFAULT_HASH_MB
         }
-        runCatching { writer?.close() }
-        runCatching { reader?.close() }
-        writer = null
-        reader = null
-        process = null
-        appliedMultiPv = DEFAULT_MULTI_PV
     }
 
     companion object {
         const val STOCKFISH_LIB_NAME = "libstockfish.so"
         const val DEFAULT_ANALYSIS_DEPTH = 14
         const val MAX_ANALYSIS_DEPTH = 30
+        const val DEFAULT_ANALYSIS_MOVETIME_MS = 3_000L
         const val DEFAULT_THREADS = 2
         const val MAX_THREADS = 4
+        const val DEFAULT_HASH_MB = 64
+        const val MIN_HASH_MB = 1
+        const val MAX_HASH_MB = 512
         const val DEFAULT_MULTI_PV = 1
         const val OVERLAY_MULTI_PV = 3
         const val MAX_MULTI_PV = 5
         const val DEFAULT_INIT_TIMEOUT_MS = 10_000L
         const val DEFAULT_READY_TIMEOUT_MS = 5_000L
         const val DEFAULT_ANALYSIS_TIMEOUT_MS = 30_000L
+        private const val STOCKFISH_DEFAULT_THREADS = 1
+        private const val STOCKFISH_DEFAULT_HASH_MB = 16
         private const val STOP_GRACE_MS = 1_000L
 
         fun forContext(context: Context): ChessEngine {

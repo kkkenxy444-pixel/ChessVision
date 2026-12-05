@@ -651,12 +651,14 @@ class ChessVisionController(
                     chessEngine.analyze(
                         recognition = recognition,
                         depth = settings.engineDepth,
-                        allowUnreliable = allowUnreliable
+                        allowUnreliable = allowUnreliable,
+                        moveTimeMs = settings.engineMoveTimeMs
                     )
                 } else {
                     chessEngine.analyze(
                         position = _uiState.value.activeFen,
-                        depth = settings.engineDepth
+                        depth = settings.engineDepth,
+                        moveTimeMs = settings.engineMoveTimeMs
                     )
                 }
 

@@ -68,6 +68,21 @@ class UciOutputParserTest {
     }
 
     @Test
+    fun `detects lowerbound and upperbound score qualifiers`() {
+        val lower = UciOutputParser.parseInfo("info depth 10 multipv 1 score cp 85 lowerbound nodes 1200 pv e2e4")!!
+        assertTrue(lower.isBound)
+        assertEquals(EvaluationScore.Centipawns(85), lower.score)
+        assertEquals(listOf("e2e4"), lower.pv)
+
+        val upper = UciOutputParser.parseInfo("info depth 10 multipv 2 score mate 3 upperbound pv d1h5")!!
+        assertTrue(upper.isBound)
+        assertEquals(EvaluationScore.Mate(3), upper.score)
+
+        val exact = UciOutputParser.parseInfo("info depth 10 multipv 1 score cp 90 nodes 1500 pv e2e4 e7e5")!!
+        assertEquals(false, exact.isBound)
+    }
+
+    @Test
     fun `parses uci moves with and without promotion`() {
         assertEquals(UciMove("e2", "e4", null), UciMove.parse("e2e4"))
         assertEquals(UciMove("e7", "e8", 'q'), UciMove.parse("E7E8Q"))

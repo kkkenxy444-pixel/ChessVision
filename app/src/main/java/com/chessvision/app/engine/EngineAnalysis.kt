@@ -153,7 +153,8 @@ data class UciInfo(
     val depth: Int,
     val score: EvaluationScore?,
     val pv: List<String>,
-    val multipv: Int = 1
+    val multipv: Int = 1,
+    val isBound: Boolean = false
 )
 
 /**

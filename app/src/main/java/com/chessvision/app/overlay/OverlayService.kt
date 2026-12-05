@@ -35,6 +35,8 @@ import com.chessvision.app.core.OrientationMode
 import com.chessvision.app.core.TurnMode
 import com.chessvision.app.engine.ChessEngine
 import com.chessvision.app.engine.EngineStatus
+import com.chessvision.app.engine.MoveCandidate
+import com.chessvision.app.recognition.RecognitionResult
 import com.chessvision.app.runtime.ChessVisionRuntime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -42,6 +44,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -82,6 +85,7 @@ class OverlayService : Service() {
     private var dragOriginY: Int = 0
 
     private var isAnalyzing: Boolean = false
+    private var activeAnalysisRunId: Long = 0L
     private var lastDetectedOrientation: BoardOrientation = BoardOrientation.WHITE_BOTTOM
     private var lastResolvedSide: FenPosition.Side = FenPosition.Side.WHITE
     private var currentOverlayData: MoveOverlayData? = null
@@ -293,10 +297,6 @@ class OverlayService : Service() {
 
     private fun onBubbleTapped() {
         dismissQuickMenu()
-        if (isAnalyzing) {
-            showShortToast("Sedang menganalisis papan...")
-            return
-        }
 
         val capture = runtime.captureController
         when (capture.state()) {
@@ -314,14 +314,18 @@ class OverlayService : Service() {
             }
         }
 
-        analysisJob?.cancel()
+        val previousJob = analysisJob
+        val runId = ++activeAnalysisRunId
         analysisJob = serviceScope.launch {
-            performTapAnalysis()
+            previousJob?.cancelAndJoin()
+            performTapAnalysis(runId)
         }
     }
 
-    private suspend fun performTapAnalysis() {
+    private suspend fun performTapAnalysis(runId: Long) {
         currentOverlayData = null
+        arrowsView?.clear()
+        arrowsView?.visibility = View.INVISIBLE
         isAnalyzing = true
         syncUiState()
 
@@ -331,8 +335,8 @@ class OverlayService : Service() {
         var finishedTiming: TapAnalysisTiming? = null
 
         try {
-            OverlayCaptureVisibilityHelper.withOverlaysHiddenForCapture(visibilityTarget) {
-                val outcome = OverlayAnalysisValidator.executeWithSingleRetry { attemptIndex ->
+            val outcome = OverlayCaptureVisibilityHelper.withOverlaysHiddenForCapture(visibilityTarget) {
+                OverlayAnalysisValidator.executeWithSingleRetry { attemptIndex ->
                     if (attemptIndex > 0) {
                         timing.markRetryUsed()
                     }
@@ -343,74 +347,94 @@ class OverlayService : Service() {
                         timing = timing
                     )
                 }
-                if (outcome == null) {
-                    outcomeLabel = "no_frame"
-                    return@withOverlaysHiddenForCapture
-                }
+            }
+            if (outcome == null) {
+                outcomeLabel = "no_frame"
+                return
+            }
 
-                val validRec = when (outcome) {
-                    is OverlayValidationOutcome.Rejected -> {
-                        outcomeLabel = "rejected"
-                        showShortToast(outcome.message)
-                        return@withOverlaysHiddenForCapture
+            val validRec = when (outcome) {
+                is OverlayValidationOutcome.Rejected -> {
+                    outcomeLabel = "rejected"
+                    showShortToast(outcome.message)
+                    return
+                }
+                is OverlayValidationOutcome.Valid -> outcome.recognition
+            }
+
+            lastDetectedOrientation = validRec.orientation
+            lastResolvedSide = validRec.fen.sideToMove
+            syncUiState()
+
+            val engineInitStartMs = SystemClock.elapsedRealtime()
+            val engineReady = ensureEngineReady(settings.engineThreads)
+            timing.addEngineInitMs(SystemClock.elapsedRealtime() - engineInitStartMs)
+            if (!engineReady) {
+                outcomeLabel = "engine_not_ready"
+                return
+            }
+
+            val (screenW, screenH) = currentScreenSize()
+            val progressGate = ProgressiveArrowGate()
+            var finalApplied = false
+
+            val engineSearchStartMs = SystemClock.elapsedRealtime()
+            val analysisResult = runtime.chessEngine.analyze(
+                recognition = validRec,
+                depth = settings.engineDepth,
+                multiPv = ChessEngine.OVERLAY_MULTI_PV,
+                moveTimeMs = settings.engineMoveTimeMs,
+                onProgress = { progressCandidates, depth ->
+                    val topProgress = progressCandidates.take(MoveArrowsOverlayView.MAX_VISIBLE_CANDIDATES)
+                    if (progressGate.shouldRenderProgress(topProgress, depth)) {
+                        serviceScope.launch(Dispatchers.Main.immediate) {
+                            if (runId != activeAnalysisRunId || finalApplied) return@launch
+                            renderOverlayCandidates(
+                                candidates = topProgress,
+                                recognition = validRec,
+                                screenWidth = screenW,
+                                screenHeight = screenH
+                            )
+                        }
                     }
-                    is OverlayValidationOutcome.Valid -> outcome.recognition
+                }
+            )
+            timing.addEngineSearchMs(SystemClock.elapsedRealtime() - engineSearchStartMs)
+
+            if (runId != activeAnalysisRunId) {
+                outcomeLabel = "superseded"
+                return
+            }
+
+            analysisResult.onSuccess { analysis ->
+                finalApplied = true
+                val candidates = analysis.candidates.take(MoveArrowsOverlayView.MAX_VISIBLE_CANDIDATES)
+                if (candidates.isEmpty()) {
+                    outcomeLabel = "no_legal_moves"
+                    showShortToast("Tidak ada langkah legal pada posisi ini.")
+                    return@onSuccess
                 }
 
-                lastDetectedOrientation = validRec.orientation
-                lastResolvedSide = validRec.fen.sideToMove
-
-                val engineInitStartMs = SystemClock.elapsedRealtime()
-                val engineReady = ensureEngineReady(settings.engineThreads)
-                timing.addEngineInitMs(SystemClock.elapsedRealtime() - engineInitStartMs)
-                if (!engineReady) {
-                    outcomeLabel = "engine_not_ready"
-                    return@withOverlaysHiddenForCapture
-                }
-
-                val engineSearchStartMs = SystemClock.elapsedRealtime()
-                val analysisResult = runtime.chessEngine.analyze(
+                renderOverlayCandidates(
+                    candidates = candidates,
                     recognition = validRec,
-                    depth = settings.engineDepth,
-                    multiPv = ChessEngine.OVERLAY_MULTI_PV
+                    screenWidth = screenW,
+                    screenHeight = screenH
                 )
-                timing.addEngineSearchMs(SystemClock.elapsedRealtime() - engineSearchStartMs)
-
-                analysisResult.onSuccess { analysis ->
-                    val candidates = analysis.candidates.take(MoveArrowsOverlayView.MAX_VISIBLE_CANDIDATES)
-                    if (candidates.isEmpty()) {
-                        outcomeLabel = "no_legal_moves"
-                        showShortToast("Tidak ada langkah legal pada posisi ini.")
-                        return@onSuccess
-                    }
-
-                    val (screenW, screenH) = currentScreenSize()
-                    val data = MoveOverlayData(
-                        candidates = candidates,
-                        corners = validRec.corners,
-                        frameWidth = validRec.frameWidth,
-                        frameHeight = validRec.frameHeight,
-                        orientation = validRec.orientation,
-                        screenWidth = screenW,
-                        screenHeight = screenH
+                outcomeLabel = "success"
+                val snapshot = timing.finish(outcomeLabel)
+                finishedTiming = snapshot
+                if (settings.saveDebugFrames) {
+                    showShortToast(snapshot.formatDebugToast())
+                } else {
+                    showShortToast(
+                        OverlayTurnResolver.formatTurnLabel(validRec.fen.sideToMove, settings.turnMode)
                     )
-                    currentOverlayData = data
-                    arrowsView?.setOverlayData(data)
-                    arrowsView?.visibility = View.VISIBLE
-                    outcomeLabel = "success"
-                    val snapshot = timing.finish(outcomeLabel)
-                    finishedTiming = snapshot
-                    if (settings.saveDebugFrames) {
-                        showShortToast(snapshot.formatDebugToast())
-                    } else {
-                        showShortToast(
-                            OverlayTurnResolver.formatTurnLabel(validRec.fen.sideToMove, settings.turnMode)
-                        )
-                    }
-                }.onFailure { err ->
-                    outcomeLabel = "engine_error"
-                    showShortToast(err.message ?: "Analisis Stockfish gagal.")
                 }
+            }.onFailure { err ->
+                finalApplied = true
+                outcomeLabel = "engine_error"
+                showShortToast(err.message ?: "Analisis Stockfish gagal.")
             }
         } catch (ce: CancellationException) {
             outcomeLabel = "cancelled"
@@ -421,9 +445,35 @@ class OverlayService : Service() {
         } finally {
             val snapshot = finishedTiming ?: timing.finish(outcomeLabel)
             Log.d(OverlayTimingTracker.LOG_TAG, snapshot.formatLogMessage())
-            isAnalyzing = false
-            syncUiState()
+            if (runId == activeAnalysisRunId) {
+                isAnalyzing = false
+                syncUiState()
+            }
         }
+    }
+
+    private fun renderOverlayCandidates(
+        candidates: List<MoveCandidate>,
+        recognition: RecognitionResult,
+        screenWidth: Int,
+        screenHeight: Int
+    ) {
+        val data = MoveOverlayData(
+            candidates = candidates,
+            corners = recognition.corners,
+            frameWidth = recognition.frameWidth,
+            frameHeight = recognition.frameHeight,
+            orientation = recognition.orientation,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight
+        )
+        if (currentOverlayData == data && arrowsView?.visibility == View.VISIBLE) {
+            return
+        }
+        currentOverlayData = data
+        arrowsView?.setOverlayData(data)
+        arrowsView?.visibility = View.VISIBLE
+        syncUiState()
     }
 
     private suspend fun captureAndRecognizeOnce(

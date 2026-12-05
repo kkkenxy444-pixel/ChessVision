@@ -91,6 +91,19 @@ fun SettingsDialog(
                     }
                 )
 
+                // Engine Move Time Limit
+                SettingSlider(
+                    title = "Batas waktu mikir",
+                    valueLabel = "${settings.engineMoveTimeMs} ms",
+                    value = settings.engineMoveTimeMs.toFloat(),
+                    valueRange = AppSettings.MIN_ENGINE_MOVETIME_MS.toFloat()..AppSettings.MAX_ENGINE_MOVETIME_MS.toFloat(),
+                    steps = 17,
+                    onValueChange = { raw ->
+                        val snapped = ((raw / 500f).roundToInt() * 500L)
+                        onUpdateSettings { it.copy(engineMoveTimeMs = snapped) }
+                    }
+                )
+
                 // Engine Threads
                 Text(
                     text = "Stockfish Threads",
