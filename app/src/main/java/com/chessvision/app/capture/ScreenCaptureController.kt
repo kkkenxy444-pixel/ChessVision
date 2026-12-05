@@ -83,6 +83,7 @@ interface ScreenCaptureController {
     fun onPermissionRequestStarted()
     fun onPermissionResult(resultCode: Int, data: Intent?)
     fun updateMinCaptureIntervalMs(intervalMs: Long)
+    fun prepareFreshFrame(discardCached: Boolean = true)
     fun acquireLatestFrame(maxAgeMs: Long = DEFAULT_MAX_FRAME_AGE_MS): CapturedFrame?
     fun stopCapture()
     fun release()
@@ -124,6 +125,9 @@ internal object ScreenCaptureSessionManager {
     @Volatile
     private var lastFrameConvertMs: Long = 0L
 
+    @Volatile
+    private var bypassThrottleUntilMs: Long = 0L
+
     private var appContext: Context? = null
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -137,6 +141,15 @@ internal object ScreenCaptureSessionManager {
 
     fun updateMinCaptureIntervalMs(intervalMs: Long) {
         minCaptureIntervalMs = intervalMs.coerceAtLeast(150L)
+    }
+
+    fun prepareFreshFrame(discardCached: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        lastFrameConvertMs = 0L
+        bypassThrottleUntilMs = now + FRESH_FRAME_BYPASS_WINDOW_MS
+        if (discardCached) {
+            clearPendingFrame()
+        }
     }
 
     fun markPermissionRequestStarted() {
@@ -319,7 +332,7 @@ internal object ScreenCaptureSessionManager {
 
             try {
                 val now = SystemClock.elapsedRealtime()
-                if (now - lastFrameConvertMs < minCaptureIntervalMs) {
+                if (now >= bypassThrottleUntilMs && now - lastFrameConvertMs < minCaptureIntervalMs) {
                     return@setOnImageAvailableListener
                 }
                 val bitmap = imageToBitmap(image) ?: return@setOnImageAvailableListener
@@ -489,6 +502,7 @@ internal object ScreenCaptureSessionManager {
     }
 
     private const val IMAGE_READER_MAX_IMAGES = 2
+    private const val FRESH_FRAME_BYPASS_WINDOW_MS = 300L
 }
 
 /**
@@ -534,6 +548,10 @@ class MediaProjectionScreenCaptureController(
 
     override fun updateMinCaptureIntervalMs(intervalMs: Long) {
         ScreenCaptureSessionManager.updateMinCaptureIntervalMs(intervalMs)
+    }
+
+    override fun prepareFreshFrame(discardCached: Boolean) {
+        ScreenCaptureSessionManager.prepareFreshFrame(discardCached)
     }
 
     override fun acquireLatestFrame(maxAgeMs: Long): CapturedFrame? =

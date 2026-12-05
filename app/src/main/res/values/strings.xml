@@ -9,4 +9,9 @@
     <string name="capture_notification_title">ChessVision Screen Capture Active</string>
     <string name="capture_notification_text">Reading chessboard frames offline on device</string>
     <string name="capture_notification_stop">Stop Capture</string>
+    <string name="overlay_notification_channel_name">Floating Overlay</string>
+    <string name="overlay_notification_channel_desc">Keeps floating chess analysis bubble active above other apps</string>
+    <string name="overlay_notification_title">ChessVision Overlay Active</string>
+    <string name="overlay_notification_text">Tap bubble to analyze board • Long-press for menu</string>
+    <string name="overlay_notification_stop">Close Overlay</string>
 </resources>

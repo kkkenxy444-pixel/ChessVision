@@ -12,9 +12,11 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -89,6 +91,19 @@ fun SettingsDialog(
                     }
                 )
 
+                // Engine Move Time Limit
+                SettingSlider(
+                    title = "Batas waktu mikir",
+                    valueLabel = "${settings.engineMoveTimeMs} ms",
+                    value = settings.engineMoveTimeMs.toFloat(),
+                    valueRange = AppSettings.MIN_ENGINE_MOVETIME_MS.toFloat()..AppSettings.MAX_ENGINE_MOVETIME_MS.toFloat(),
+                    steps = 17,
+                    onValueChange = { raw ->
+                        val snapped = ((raw / 500f).roundToInt() * 500L)
+                        onUpdateSettings { it.copy(engineMoveTimeMs = snapped) }
+                    }
+                )
+
                 // Engine Threads
                 Text(
                     text = "Stockfish Threads",
@@ -138,6 +153,34 @@ fun SettingsDialog(
                             label = { Text(cpuMode.label) }
                         )
                     }
+                }
+
+                // Debug Capture Toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Simpan frame debug",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Text(
+                            text = "Simpan PNG & log ke folder debug saat deteksi ditolak",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.saveDebugFrames,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings { it.copy(saveDebugFrames = enabled) }
+                        }
+                    )
                 }
             }
         },

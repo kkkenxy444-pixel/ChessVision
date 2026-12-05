@@ -63,4 +63,17 @@ class FenComposerTest {
         assertEquals(SquareContent.BLACK_KING, squares[60]) // e8
         assertEquals(startPlacement, FenComposer.squaresToPlacement(squares))
     }
+
+    @Test
+    fun `composeFen drops castling when king or rook moved and keeps en passant as dash`() {
+        // White king on d1 (off e1), rooks still on a1/h1 -> no white castling rights
+        val kingOnD1 = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/R2K3R"
+        assertEquals("kq", FenComposer.inferCastling(kingOnD1))
+        assertEquals("$kingOnD1 w kq - 0 1", FenComposer.composeFen(kingOnD1).value)
+
+        // Rooks off a1/h1 while king is on e1 -> no castling rights
+        val rooksMoved = "1r2k1r1/pppppppp/8/8/8/8/PPPPPPPP/1R2K1R1"
+        assertEquals("-", FenComposer.inferCastling(rooksMoved))
+        assertEquals("$rooksMoved b - - 0 1", FenComposer.composeFen(rooksMoved, FenPosition.Side.BLACK).value)
+    }
 }
