@@ -22,8 +22,8 @@ import com.chessvision.app.ui.home.HomeScreen
 import com.chessvision.app.ui.theme.ChessVisionTheme
 
 /**
- * Entry point activity hosting the ChessVision Compose UI and coordinating screen capture,
- * floating overlay service, offline ONNX board recognition, manual board editing, and Stockfish.
+ * Entry point activity hosting the ChessVision Compose UI and coordinating screen capture
+ * consent, floating overlay service permissions, and settings.
  */
 class MainActivity : ComponentActivity() {
 
@@ -71,13 +71,11 @@ class MainActivity : ComponentActivity() {
     private val lifecycleObserver = LifecycleEventObserver { _, event ->
         when (event) {
             Lifecycle.Event.ON_START -> {
-                controller.onForeground()
                 controller.updateOverlayPermission(OverlayPermissionHelper.canDrawOverlays(this))
                 if (ChessVisionRuntime.consumePendingCaptureConsent()) {
                     requestScreenCaptureWithNotificationCheck()
                 }
             }
-            Lifecycle.Event.ON_STOP -> controller.onBackground()
             else -> Unit
         }
     }
@@ -100,18 +98,6 @@ class MainActivity : ComponentActivity() {
                     onStopCaptureClick = { controller.stopCapture() },
                     onStartOverlayClick = { requestOverlayStart() },
                     onStopOverlayClick = { stopOverlayService() },
-                    onRescanClick = { controller.rescanNow() },
-                    onSquareClick = { idx -> controller.selectSquare(idx) },
-                    onEditSquare = { content -> controller.editSelectedSquare(content) },
-                    onUndoEditClick = { controller.undoEdit() },
-                    onResetEditsClick = { controller.resetEdits() },
-                    onFlipBoardClick = { controller.flipBoardOrientation() },
-                    onToggleSideClick = { controller.toggleSideToMove() },
-                    onUseSampleClick = { controller.useSamplePosition() },
-                    onAnalyzePositionClick = { controller.requestAnalyzePosition() },
-                    onStopAnalysisClick = { controller.stopAnalysis() },
-                    onConfirmUnreliableAnalysis = { controller.confirmAnalyzeUnreliable() },
-                    onDismissReviewDialog = { controller.dismissReviewConfirmation() },
                     onUpdateSettings = { transform -> controller.updateSettings(transform) },
                     onResetSettings = { controller.resetSettings() }
                 )
