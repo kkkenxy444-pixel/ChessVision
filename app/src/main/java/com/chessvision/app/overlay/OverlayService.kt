@@ -13,7 +13,9 @@ import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
@@ -323,19 +325,32 @@ class OverlayService : Service() {
         isAnalyzing = true
         syncUiState()
 
+        val timing = OverlayTimingTracker { SystemClock.elapsedRealtime() }
+        val settings = settingsRepository.settings.value
+        var outcomeLabel = "aborted"
+        var finishedTiming: TapAnalysisTiming? = null
+
         try {
             OverlayCaptureVisibilityHelper.withOverlaysHiddenForCapture(visibilityTarget) {
-                val settings = settingsRepository.settings.value
                 val outcome = OverlayAnalysisValidator.executeWithSingleRetry { attemptIndex ->
+                    if (attemptIndex > 0) {
+                        timing.markRetryUsed()
+                    }
                     captureAndRecognizeOnce(
                         settings = settings,
                         discardCached = attemptIndex == 0,
-                        isFinalAttempt = attemptIndex > 0
+                        isFinalAttempt = attemptIndex > 0,
+                        timing = timing
                     )
-                } ?: return@withOverlaysHiddenForCapture
+                }
+                if (outcome == null) {
+                    outcomeLabel = "no_frame"
+                    return@withOverlaysHiddenForCapture
+                }
 
                 val validRec = when (outcome) {
                     is OverlayValidationOutcome.Rejected -> {
+                        outcomeLabel = "rejected"
                         showShortToast(outcome.message)
                         return@withOverlaysHiddenForCapture
                     }
@@ -345,19 +360,26 @@ class OverlayService : Service() {
                 lastDetectedOrientation = validRec.orientation
                 lastResolvedSide = validRec.fen.sideToMove
 
-                if (!ensureEngineReady(settings.engineThreads)) {
+                val engineInitStartMs = SystemClock.elapsedRealtime()
+                val engineReady = ensureEngineReady(settings.engineThreads)
+                timing.addEngineInitMs(SystemClock.elapsedRealtime() - engineInitStartMs)
+                if (!engineReady) {
+                    outcomeLabel = "engine_not_ready"
                     return@withOverlaysHiddenForCapture
                 }
 
+                val engineSearchStartMs = SystemClock.elapsedRealtime()
                 val analysisResult = runtime.chessEngine.analyze(
                     recognition = validRec,
                     depth = settings.engineDepth,
                     multiPv = ChessEngine.OVERLAY_MULTI_PV
                 )
+                timing.addEngineSearchMs(SystemClock.elapsedRealtime() - engineSearchStartMs)
 
                 analysisResult.onSuccess { analysis ->
                     val candidates = analysis.candidates.take(MoveArrowsOverlayView.MAX_VISIBLE_CANDIDATES)
                     if (candidates.isEmpty()) {
+                        outcomeLabel = "no_legal_moves"
                         showShortToast("Tidak ada langkah legal pada posisi ini.")
                         return@onSuccess
                     }
@@ -375,18 +397,30 @@ class OverlayService : Service() {
                     currentOverlayData = data
                     arrowsView?.setOverlayData(data)
                     arrowsView?.visibility = View.VISIBLE
-                    showShortToast(
-                        OverlayTurnResolver.formatTurnLabel(validRec.fen.sideToMove, settings.turnMode)
-                    )
+                    outcomeLabel = "success"
+                    val snapshot = timing.finish(outcomeLabel)
+                    finishedTiming = snapshot
+                    if (settings.saveDebugFrames) {
+                        showShortToast(snapshot.formatDebugToast())
+                    } else {
+                        showShortToast(
+                            OverlayTurnResolver.formatTurnLabel(validRec.fen.sideToMove, settings.turnMode)
+                        )
+                    }
                 }.onFailure { err ->
+                    outcomeLabel = "engine_error"
                     showShortToast(err.message ?: "Analisis Stockfish gagal.")
                 }
             }
         } catch (ce: CancellationException) {
+            outcomeLabel = "cancelled"
             throw ce
         } catch (t: Throwable) {
+            outcomeLabel = "error"
             showShortToast(t.message ?: "Gagal menganalisis papan.")
         } finally {
+            val snapshot = finishedTiming ?: timing.finish(outcomeLabel)
+            Log.d(OverlayTimingTracker.LOG_TAG, snapshot.formatLogMessage())
             isAnalyzing = false
             syncUiState()
         }
@@ -395,8 +429,10 @@ class OverlayService : Service() {
     private suspend fun captureAndRecognizeOnce(
         settings: AppSettings,
         discardCached: Boolean,
-        isFinalAttempt: Boolean
+        isFinalAttempt: Boolean,
+        timing: OverlayTimingTracker
     ): OverlayValidationOutcome? {
+        val frameStartMs = SystemClock.elapsedRealtime()
         val capture = runtime.captureController
         capture.prepareFreshFrame(discardCached = discardCached)
 
@@ -411,6 +447,7 @@ class OverlayService : Service() {
             }
             frame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
         }
+        timing.addFrameWaitMs(SystemClock.elapsedRealtime() - frameStartMs)
 
         if (capture.state() != CaptureState.ACTIVE) {
             frame?.bitmap?.let { if (!it.isRecycled) it.recycle() }
@@ -431,36 +468,53 @@ class OverlayService : Service() {
         }
 
         val initialSide = settings.turnMode.resolveSide(lastDetectedOrientation)
+        val onnxStartMs = SystemClock.elapsedRealtime()
         return runtime.recognitionMutex.withLock {
-            if (!runtime.recognizer.isReady()) {
-                runtime.recognizer.warmUp(settings.cpuUsageMode.onnxThreads)
-            }
-            frame.consume { bitmap ->
-                val rawRecognition = runtime.recognizer.recognize(
-                    bitmap = bitmap,
-                    sideToMove = initialSide,
-                    confidenceThreshold = settings.confidenceThreshold,
-                    orientationMode = settings.orientationMode
-                )
-                val recognition = rawRecognition?.let {
-                    OverlayTurnResolver.applyTurn(it, settings.turnMode)
+            val mutexWaitMs = SystemClock.elapsedRealtime() - onnxStartMs
+            var onnxRecorded = false
+            try {
+                if (!runtime.recognizer.isReady()) {
+                    runtime.recognizer.warmUp(settings.cpuUsageMode.onnxThreads)
                 }
-                val outcome = OverlayAnalysisValidator.validate(recognition)
-                if (settings.saveDebugFrames &&
-                    outcome is OverlayValidationOutcome.Rejected &&
-                    (!outcome.retryable || isFinalAttempt)
-                ) {
-                    withContext(Dispatchers.IO) {
-                        DebugFrameSaver.saveRejectedCapture(
-                            context = applicationContext,
-                            bitmap = bitmap,
-                            recognition = recognition,
-                            rejectionMessage = outcome.message,
-                            settings = settings
-                        )
+                frame.consume { bitmap ->
+                    val rawRecognition = runtime.recognizer.recognize(
+                        bitmap = bitmap,
+                        sideToMove = initialSide,
+                        confidenceThreshold = settings.confidenceThreshold,
+                        orientationMode = settings.orientationMode
+                    )
+                    val recognition = rawRecognition?.let {
+                        OverlayTurnResolver.applyTurn(it, settings.turnMode)
                     }
+                    val outcome = OverlayAnalysisValidator.validate(recognition)
+                    timing.addOnnxMs(
+                        durationMs = SystemClock.elapsedRealtime() - onnxStartMs,
+                        mutexWaitDurationMs = mutexWaitMs
+                    )
+                    onnxRecorded = true
+                    if (settings.saveDebugFrames &&
+                        outcome is OverlayValidationOutcome.Rejected &&
+                        (!outcome.retryable || isFinalAttempt)
+                    ) {
+                        withContext(Dispatchers.IO) {
+                            DebugFrameSaver.saveRejectedCapture(
+                                context = applicationContext,
+                                bitmap = bitmap,
+                                recognition = recognition,
+                                rejectionMessage = outcome.message,
+                                settings = settings
+                            )
+                        }
+                    }
+                    outcome
                 }
-                outcome
+            } finally {
+                if (!onnxRecorded) {
+                    timing.addOnnxMs(
+                        durationMs = SystemClock.elapsedRealtime() - onnxStartMs,
+                        mutexWaitDurationMs = mutexWaitMs
+                    )
+                }
             }
         }
     }
