@@ -16,6 +16,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.chessvision.app.overlay.OverlayPermissionHelper
 import com.chessvision.app.overlay.OverlayService
+import com.chessvision.app.runtime.ChessVisionRuntime
 import com.chessvision.app.ui.ChessVisionController
 import com.chessvision.app.ui.home.HomeScreen
 import com.chessvision.app.ui.theme.ChessVisionTheme
@@ -72,6 +73,9 @@ class MainActivity : ComponentActivity() {
             Lifecycle.Event.ON_START -> {
                 controller.onForeground()
                 controller.updateOverlayPermission(OverlayPermissionHelper.canDrawOverlays(this))
+                if (ChessVisionRuntime.consumePendingCaptureConsent()) {
+                    requestScreenCaptureWithNotificationCheck()
+                }
             }
             Lifecycle.Event.ON_STOP -> controller.onBackground()
             else -> Unit

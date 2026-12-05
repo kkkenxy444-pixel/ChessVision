@@ -83,6 +83,7 @@ interface ScreenCaptureController {
     fun onPermissionRequestStarted()
     fun onPermissionResult(resultCode: Int, data: Intent?)
     fun updateMinCaptureIntervalMs(intervalMs: Long)
+    fun prepareFreshFrame(discardCached: Boolean = true)
     fun acquireLatestFrame(maxAgeMs: Long = DEFAULT_MAX_FRAME_AGE_MS): CapturedFrame?
     fun stopCapture()
     fun release()
@@ -137,6 +138,13 @@ internal object ScreenCaptureSessionManager {
 
     fun updateMinCaptureIntervalMs(intervalMs: Long) {
         minCaptureIntervalMs = intervalMs.coerceAtLeast(150L)
+    }
+
+    fun prepareFreshFrame(discardCached: Boolean) {
+        lastFrameConvertMs = 0L
+        if (discardCached) {
+            clearPendingFrame()
+        }
     }
 
     fun markPermissionRequestStarted() {
@@ -534,6 +542,10 @@ class MediaProjectionScreenCaptureController(
 
     override fun updateMinCaptureIntervalMs(intervalMs: Long) {
         ScreenCaptureSessionManager.updateMinCaptureIntervalMs(intervalMs)
+    }
+
+    override fun prepareFreshFrame(discardCached: Boolean) {
+        ScreenCaptureSessionManager.prepareFreshFrame(discardCached)
     }
 
     override fun acquireLatestFrame(maxAgeMs: Long): CapturedFrame? =

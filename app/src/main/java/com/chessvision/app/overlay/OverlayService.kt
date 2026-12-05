@@ -14,6 +14,7 @@ import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.IBinder
 import android.util.DisplayMetrics
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -22,13 +23,30 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.chessvision.app.MainActivity
 import com.chessvision.app.R
+import com.chessvision.app.capture.CapturePermissionState
+import com.chessvision.app.capture.CaptureState
 import com.chessvision.app.core.AppSettingsRepository
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.core.FenPosition
 import com.chessvision.app.core.OrientationMode
+import com.chessvision.app.engine.ChessEngine
+import com.chessvision.app.engine.EngineStatus
+import com.chessvision.app.runtime.ChessVisionRuntime
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -39,11 +57,15 @@ import kotlin.math.roundToInt
 class OverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
+    private lateinit var runtime: ChessVisionRuntime
     private lateinit var settingsRepository: AppSettingsRepository
 
-    private var arrowsView: MoveArrowsOverlayView? = null
-    private var arrowsParams: WindowManager.LayoutParams? = null
+    private var runtimeAcquired = false
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var analysisJob: Job? = null
+    private var settingsObserverJob: Job? = null
 
+    private var arrowsView: MoveArrowsOverlayView? = null
     private var bubbleView: FloatingBubbleView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
 
@@ -53,7 +75,7 @@ class OverlayService : Service() {
     private var dragOriginX: Int = 0
     private var dragOriginY: Int = 0
 
-    private var sideToMove: FenPosition.Side = FenPosition.Side.WHITE
+    private var isAnalyzing: Boolean = false
     private var lastDetectedOrientation: BoardOrientation = BoardOrientation.WHITE_BOTTOM
     private var currentOverlayData: MoveOverlayData? = null
     private var displayListener: DisplayManager.DisplayListener? = null
@@ -63,7 +85,15 @@ class OverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        settingsRepository = AppSettingsRepository(applicationContext)
+        runtime = ChessVisionRuntime.acquire(applicationContext)
+        runtimeAcquired = true
+        settingsRepository = runtime.settingsRepository
+
+        settingsObserverJob = serviceScope.launch {
+            settingsRepository.settings.collect {
+                syncUiState()
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -82,11 +112,7 @@ class OverlayService : Service() {
                 ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), serviceType)
 
                 if (!OverlayPermissionHelper.canDrawOverlays(this)) {
-                    Toast.makeText(
-                        this,
-                        "Izin tampilkan di atas aplikasi lain belum aktif.",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    showShortToast("Izin tampilkan di atas aplikasi lain belum aktif.")
                     stopOverlayAndSelf()
                     return START_NOT_STICKY
                 }
@@ -116,9 +142,16 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        analysisJob?.cancel()
+        settingsObserverJob?.cancel()
+        serviceScope.cancel()
         unregisterDisplayListener()
         detachAllOverlayWindows()
         _isRunning.value = false
+        if (runtimeAcquired) {
+            ChessVisionRuntime.release()
+            runtimeAcquired = false
+        }
         super.onDestroy()
     }
 
@@ -209,7 +242,6 @@ class OverlayService : Service() {
             windowManager.addView(arrowView, arrowLp)
             windowManager.addView(bubble, bubbleLp)
             arrowsView = arrowView
-            arrowsParams = arrowLp
             bubbleView = bubble
             bubbleParams = bubbleLp
             syncUiState()
@@ -218,26 +250,231 @@ class OverlayService : Service() {
             runCatching { windowManager.removeViewImmediate(bubble) }
             runCatching { windowManager.removeViewImmediate(arrowView) }
             arrowsView = null
-            arrowsParams = null
             bubbleView = null
             bubbleParams = null
-            Toast.makeText(
-                this,
-                t.message ?: "Gagal menampilkan floating overlay.",
-                Toast.LENGTH_SHORT
-            ).show()
+            showShortToast(t.message ?: "Gagal menampilkan floating overlay.")
             false
         }
     }
 
     private fun onBubbleTapped() {
         dismissQuickMenu()
-        hideArrows()
-        Toast.makeText(
-            this,
-            "Overlay aktif — ketuk akan menjalankan analisis di langkah berikutnya.",
-            Toast.LENGTH_SHORT
-        ).show()
+        if (isAnalyzing) {
+            showShortToast("Sedang menganalisis papan...")
+            return
+        }
+
+        val capture = runtime.captureController
+        when (capture.state()) {
+            CaptureState.REQUESTING_PERMISSION,
+            CaptureState.STARTING -> {
+                showShortToast("Menunggu izin rekam layar...")
+                return
+            }
+            CaptureState.ACTIVE -> Unit
+            CaptureState.IDLE,
+            CaptureState.STOPPED_BY_SYSTEM,
+            CaptureState.ERROR -> {
+                requestCaptureReconsent(capture.permissionState.value, capture.state())
+                return
+            }
+        }
+
+        analysisJob?.cancel()
+        analysisJob = serviceScope.launch {
+            performTapAnalysis()
+        }
+    }
+
+    private suspend fun performTapAnalysis() {
+        val wasArrowsVisible = arrowsView?.visibility == View.VISIBLE
+        currentOverlayData = null
+        arrowsView?.clear()
+        arrowsView?.visibility = View.GONE
+
+        isAnalyzing = true
+        syncUiState()
+
+        try {
+            // Give SurfaceFlinger 2 display frames so old arrows disappear before screen capture.
+            awaitDisplayFrames(FRAMES_BEFORE_CAPTURE)
+
+            val capture = runtime.captureController
+            capture.prepareFreshFrame(discardCached = wasArrowsVisible)
+            bubbleView?.invalidate()
+
+            var frame = if (!wasArrowsVisible) {
+                capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
+            } else {
+                null
+            }
+
+            if (frame == null) {
+                withTimeoutOrNull(FRESH_FRAME_WAIT_MS) {
+                    capture.frameNotifications.first()
+                }
+                frame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
+            }
+
+            if (capture.state() != CaptureState.ACTIVE) {
+                frame?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+                requestCaptureReconsent(capture.permissionState.value, capture.state())
+                return
+            }
+
+            if (frame == null) {
+                showShortToast("Frame layar belum tersedia. Coba tap ulang.")
+                return
+            }
+
+            val modelErr = runtime.modelError.value
+            if (modelErr != null) {
+                frame.bitmap.let { if (!it.isRecycled) it.recycle() }
+                showShortToast("Model pengenalan papan error: $modelErr")
+                return
+            }
+
+            val settings = settingsRepository.settings.value
+            val recognition = runtime.recognitionMutex.withLock {
+                if (!runtime.recognizer.isReady()) {
+                    runtime.recognizer.warmUp(settings.cpuUsageMode.onnxThreads)
+                }
+                frame.consume { bitmap ->
+                    runtime.recognizer.recognize(
+                        bitmap = bitmap,
+                        sideToMove = settings.sideToMove,
+                        confidenceThreshold = settings.confidenceThreshold,
+                        orientationMode = settings.orientationMode
+                    )
+                }
+            }
+
+            val validRec = when (val outcome = OverlayAnalysisValidator.validate(recognition)) {
+                is OverlayValidationOutcome.Rejected -> {
+                    showShortToast(outcome.message)
+                    return
+                }
+                is OverlayValidationOutcome.Valid -> outcome.recognition
+            }
+
+            if (!ensureEngineReady(settings.engineThreads)) {
+                return
+            }
+
+            val analysisResult = runtime.chessEngine.analyze(
+                recognition = validRec,
+                depth = settings.engineDepth,
+                multiPv = ChessEngine.OVERLAY_MULTI_PV
+            )
+
+            analysisResult.onSuccess { analysis ->
+                val candidates = analysis.candidates.take(MoveArrowsOverlayView.MAX_VISIBLE_CANDIDATES)
+                if (candidates.isEmpty()) {
+                    showShortToast("Tidak ada langkah legal pada posisi ini.")
+                    return@onSuccess
+                }
+
+                lastDetectedOrientation = validRec.orientation
+                val (screenW, screenH) = currentScreenSize()
+                val data = MoveOverlayData(
+                    candidates = candidates,
+                    corners = validRec.corners,
+                    frameWidth = validRec.frameWidth,
+                    frameHeight = validRec.frameHeight,
+                    orientation = validRec.orientation,
+                    screenWidth = screenW,
+                    screenHeight = screenH
+                )
+                currentOverlayData = data
+                arrowsView?.setOverlayData(data)
+                arrowsView?.visibility = View.VISIBLE
+            }.onFailure { err ->
+                showShortToast(err.message ?: "Analisis Stockfish gagal.")
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            showShortToast(t.message ?: "Gagal menganalisis papan.")
+        } finally {
+            isAnalyzing = false
+            syncUiState()
+        }
+    }
+
+    private suspend fun ensureEngineReady(threads: Int): Boolean {
+        val engine = runtime.chessEngine
+        when (engine.status.value) {
+            EngineStatus.READY -> {
+                engine.configureThreads(threads)
+                return true
+            }
+            EngineStatus.INITIALIZING -> {
+                val settled = withTimeoutOrNull(ENGINE_WAIT_TIMEOUT_MS) {
+                    engine.status.first { it != EngineStatus.INITIALIZING }
+                }
+                if (settled == EngineStatus.READY) {
+                    engine.configureThreads(threads)
+                    return true
+                }
+                showShortToast("Engine Stockfish masih disiapkan, coba lagi sebentar.")
+                return false
+            }
+            EngineStatus.OFFLINE,
+            EngineStatus.ERROR -> {
+                val init = engine.initialize(threads = threads, multiPv = ChessEngine.OVERLAY_MULTI_PV)
+                if (init.isSuccess && engine.status.value == EngineStatus.READY) {
+                    return true
+                }
+                val errMsg = engine.lastError.value ?: init.exceptionOrNull()?.message
+                showShortToast(
+                    if (errMsg.isNullOrBlank()) {
+                        "Engine Stockfish belum siap."
+                    } else {
+                        "Engine Stockfish belum siap: $errMsg"
+                    }
+                )
+                return false
+            }
+        }
+    }
+
+    private fun requestCaptureReconsent(
+        permissionState: CapturePermissionState,
+        captureState: CaptureState
+    ) {
+        val message = if (permissionState == CapturePermissionState.REVOKED_BY_SYSTEM ||
+            captureState == CaptureState.STOPPED_BY_SYSTEM
+        ) {
+            "Izin rekam layar kedaluwarsa. Minta izin ulang di ChessVision..."
+        } else {
+            "Izin rekam layar belum aktif. Membuka ChessVision..."
+        }
+        showShortToast(message)
+        ChessVisionRuntime.requestCaptureConsentFromOverlay()
+        runCatching {
+            val intent = Intent(this, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                )
+            }
+            startActivity(intent)
+        }
+    }
+
+    private suspend fun awaitDisplayFrames(frameCount: Int) {
+        repeat(frameCount) {
+            suspendCancellableCoroutine<Unit> { cont ->
+                val callback = Choreographer.FrameCallback {
+                    if (cont.isActive) cont.resume(Unit)
+                }
+                Choreographer.getInstance().postFrameCallback(callback)
+                cont.invokeOnCancellation {
+                    Choreographer.getInstance().removeFrameCallback(callback)
+                }
+            }
+        }
     }
 
     private fun toggleQuickMenu() {
@@ -279,10 +516,11 @@ class OverlayService : Service() {
                 stopOverlayAndSelf()
             }
         )
+        val currentSettings = settingsRepository.settings.value
         menu.updateState(
-            orientationMode = settingsRepository.settings.value.orientationMode,
+            orientationMode = currentSettings.orientationMode,
             effectiveOrientation = resolveEffectiveOrientation(),
-            sideToMove = sideToMove,
+            sideToMove = currentSettings.sideToMove,
             arrowsVisible = arrowsView?.visibility == View.VISIBLE
         )
 
@@ -356,27 +594,26 @@ class OverlayService : Service() {
             BoardOrientation.WHITE_BOTTOM
         }
         lastDetectedOrientation = nextOrientation
-
-        currentOverlayData?.let { existing ->
-            val updated = existing.copy(orientation = nextOrientation)
-            currentOverlayData = updated
-            arrowsView?.setOverlayData(updated)
+        clearArrows()
+        val label = if (nextOrientation == BoardOrientation.BLACK_BOTTOM) {
+            "Hitam di bawah"
+        } else {
+            "Putih di bawah"
         }
-        syncUiState()
+        showShortToast("Orientasi: $label. Tap bubble untuk analisis.")
     }
 
     private fun toggleSideToMove() {
-        sideToMove = if (sideToMove == FenPosition.Side.WHITE) {
+        val currentSide = settingsRepository.settings.value.sideToMove
+        val nextSide = if (currentSide == FenPosition.Side.WHITE) {
             FenPosition.Side.BLACK
         } else {
             FenPosition.Side.WHITE
         }
-        syncUiState()
-    }
-
-    private fun hideArrows() {
-        arrowsView?.visibility = View.GONE
-        syncUiState()
+        settingsRepository.update { it.copy(sideToMove = nextSide) }
+        clearArrows()
+        val label = if (nextSide == FenPosition.Side.WHITE) "Putih" else "Hitam"
+        showShortToast("Giliran jalan: $label. Tap bubble untuk analisis.")
     }
 
     private fun clearArrows() {
@@ -395,18 +632,23 @@ class OverlayService : Service() {
     }
 
     private fun syncUiState() {
+        val currentSettings = settingsRepository.settings.value
         val arrowsShown = arrowsView?.visibility == View.VISIBLE && currentOverlayData != null
         bubbleView?.updateState(
-            analyzing = false,
+            analyzing = isAnalyzing,
             arrowsVisible = arrowsShown,
-            turn = sideToMove
+            turn = currentSettings.sideToMove
         )
         quickMenuView?.updateState(
-            orientationMode = settingsRepository.settings.value.orientationMode,
+            orientationMode = currentSettings.orientationMode,
             effectiveOrientation = resolveEffectiveOrientation(),
-            sideToMove = sideToMove,
+            sideToMove = currentSettings.sideToMove,
             arrowsVisible = arrowsShown
         )
+    }
+
+    private fun showShortToast(message: String) {
+        Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
     }
 
     private fun reclampBubbleToScreen() {
@@ -472,10 +714,10 @@ class OverlayService : Service() {
             runCatching { windowManager.removeViewImmediate(view) }
         }
         arrowsView = null
-        arrowsParams = null
     }
 
     private fun stopOverlayAndSelf() {
+        analysisJob?.cancel()
         detachAllOverlayWindows()
         _isRunning.value = false
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -530,6 +772,10 @@ class OverlayService : Service() {
     companion object {
         private const val CHANNEL_ID = "chessvision_overlay"
         private const val NOTIFICATION_ID = 1002
+        private const val FRAMES_BEFORE_CAPTURE = 2
+        private const val FRESH_FRAME_WAIT_MS = 650L
+        private const val OVERLAY_MAX_FRAME_AGE_MS = 10_000L
+        private const val ENGINE_WAIT_TIMEOUT_MS = 3_000L
 
         const val ACTION_START = "com.chessvision.app.overlay.ACTION_START"
         const val ACTION_STOP = "com.chessvision.app.overlay.ACTION_STOP"

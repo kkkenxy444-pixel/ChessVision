@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.Intent
 import com.chessvision.app.capture.CapturePermissionState
 import com.chessvision.app.capture.CaptureState
-import com.chessvision.app.capture.MediaProjectionScreenCaptureController
 import com.chessvision.app.capture.ScreenCaptureController
 import com.chessvision.app.core.AppSettings
 import com.chessvision.app.core.AppSettingsRepository
@@ -24,6 +23,7 @@ import com.chessvision.app.recognition.FrameStabilizer
 import com.chessvision.app.recognition.ModelLoadException
 import com.chessvision.app.recognition.RecognitionPostProcessor
 import com.chessvision.app.recognition.RecognitionResult
+import com.chessvision.app.runtime.ChessVisionRuntime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -74,24 +74,30 @@ class ChessVisionController(
     private val settingsRepository: AppSettingsRepository,
     private val captureController: ScreenCaptureController,
     private val recognizer: BoardRecognizer,
-    private val chessEngine: ChessEngine
+    private val chessEngine: ChessEngine,
+    private val recognizerMutex: Mutex = Mutex(),
+    private val ownsRuntimeResources: Boolean = true,
+    private val onReleaseRuntime: ((Boolean) -> Unit)? = null,
+    private val runtimeModelError: StateFlow<String?>? = null
 ) : AutoCloseable {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val recognizerMutex = Mutex()
     private val stabilizer = FrameStabilizer()
 
     private val initialSnapshot = BoardSnapshot(
         recognitionResult = null,
         activeFen = FenPosition.SAMPLE_ANALYSIS_POSITION,
         isSamplePosition = true,
-        sideToMove = FenPosition.SAMPLE_ANALYSIS_POSITION.sideToMove,
+        sideToMove = settingsRepository.settings.value.sideToMove,
         sampleOrientation = BoardOrientation.WHITE_BOTTOM
     )
     private val editorManager = BoardEditorManager(initialSnapshot)
 
     private val _uiState = MutableStateFlow(
-        ChessVisionUiState(settings = settingsRepository.settings.value)
+        ChessVisionUiState(
+            settings = settingsRepository.settings.value,
+            sideToMove = settingsRepository.settings.value.sideToMove
+        )
     )
     val uiState: StateFlow<ChessVisionUiState> = _uiState.asStateFlow()
 
@@ -112,14 +118,31 @@ class ChessVisionController(
                 chessEngine.configureThreads(settings.engineThreads)
                 _uiState.update { state ->
                     val revalidatedRec = state.recognitionResult?.let { rec ->
-                        RecognitionPostProcessor.revalidateWithThreshold(rec, settings.confidenceThreshold)
+                        val withThreshold = RecognitionPostProcessor.revalidateWithThreshold(
+                            rec,
+                            settings.confidenceThreshold
+                        )
+                        if (settings.sideToMove != state.sideToMove) {
+                            withThreshold.copy(
+                                fen = FenComposer.composeFen(withThreshold.placement, settings.sideToMove)
+                            )
+                        } else {
+                            withThreshold
+                        }
                     }
                     if (revalidatedRec != null) {
                         stabilizer.updateManually(revalidatedRec)
                     }
+                    val updatedFen = if (settings.sideToMove != state.sideToMove) {
+                        revalidatedRec?.fen ?: FenComposer.composeFen(state.activeFen.placement, settings.sideToMove)
+                    } else {
+                        state.activeFen
+                    }
                     state.copy(
                         settings = settings,
-                        recognitionResult = revalidatedRec
+                        sideToMove = settings.sideToMove,
+                        recognitionResult = revalidatedRec,
+                        activeFen = updatedFen
                     )
                 }
             }
@@ -151,7 +174,7 @@ class ChessVisionController(
                     )
                 }
 
-                if (capState == CaptureState.ACTIVE) {
+                if (capState == CaptureState.ACTIVE && !OverlayService.isRunning.value) {
                     startCaptureLoop()
                 } else {
                     stopCaptureLoop()
@@ -186,11 +209,25 @@ class ChessVisionController(
         scope.launch {
             OverlayService.isRunning.collect { running ->
                 _uiState.update { it.copy(isOverlayActive = running) }
+                if (running) {
+                    stopCaptureLoop()
+                } else if (captureController.state() == CaptureState.ACTIVE) {
+                    startCaptureLoop()
+                }
+            }
+        }
+
+        runtimeModelError?.let { errorFlow ->
+            scope.launch {
+                errorFlow.collect { err ->
+                    _uiState.update { it.copy(modelError = err) }
+                }
             }
         }
     }
 
     private fun initializeEngineAndModel() {
+        if (!ownsRuntimeResources) return
         val currentSettings = settingsRepository.settings.value
         scope.launch {
             chessEngine.initialize(threads = currentSettings.engineThreads)
@@ -465,12 +502,13 @@ class ChessVisionController(
     }
 
     fun toggleSideToMove() {
+        val nextTurn = if (_uiState.value.sideToMove == FenPosition.Side.WHITE) {
+            FenPosition.Side.BLACK
+        } else {
+            FenPosition.Side.WHITE
+        }
+        settingsRepository.update { it.copy(sideToMove = nextTurn) }
         _uiState.update { state ->
-            val nextTurn = if (state.sideToMove == FenPosition.Side.WHITE) {
-                FenPosition.Side.BLACK
-            } else {
-                FenPosition.Side.WHITE
-            }
             val updatedRec = state.recognitionResult?.let { rec ->
                 val recomposed = FenComposer.composeFen(rec.placement, nextTurn)
                 rec.copy(fen = recomposed).also { stabilizer.updateManually(it) }
@@ -643,15 +681,20 @@ class ChessVisionController(
     fun releaseForDestroy(isChangingConfigurations: Boolean) {
         analysisJob?.cancel()
         stopCaptureLoop()
-        if (!isChangingConfigurations && !OverlayService.isRunning.value) {
-            captureController.stopCapture()
-        }
-        val engineToClose = chessEngine
-        val recognizerToClose = recognizer
-        scope.cancel()
-        CoroutineScope(Dispatchers.IO).launch {
-            runCatching { engineToClose.close() }
-            runCatching { recognizerToClose.close() }
+        if (ownsRuntimeResources) {
+            if (!isChangingConfigurations && !OverlayService.isRunning.value) {
+                captureController.stopCapture()
+            }
+            val engineToClose = chessEngine
+            val recognizerToClose = recognizer
+            scope.cancel()
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching { engineToClose.close() }
+                runCatching { recognizerToClose.close() }
+            }
+        } else {
+            scope.cancel()
+            onReleaseRuntime?.invoke(isChangingConfigurations)
         }
     }
 
@@ -699,12 +742,18 @@ class ChessVisionController(
 
     companion object {
         fun create(context: Context): ChessVisionController {
-            val appContext = context.applicationContext
+            val runtime = ChessVisionRuntime.acquire(context.applicationContext)
             return ChessVisionController(
-                settingsRepository = AppSettingsRepository(appContext),
-                captureController = MediaProjectionScreenCaptureController(appContext),
-                recognizer = ChessBoardRecognizer.create(appContext),
-                chessEngine = ChessEngine.forContext(appContext)
+                settingsRepository = runtime.settingsRepository,
+                captureController = runtime.captureController,
+                recognizer = runtime.recognizer,
+                chessEngine = runtime.chessEngine,
+                recognizerMutex = runtime.recognitionMutex,
+                ownsRuntimeResources = false,
+                onReleaseRuntime = { isConfigChange ->
+                    ChessVisionRuntime.release(stopCaptureIfLast = !isConfigChange)
+                },
+                runtimeModelError = runtime.modelError
             )
         }
     }

@@ -37,7 +37,8 @@ data class AppSettings(
     val engineDepth: Int = DEFAULT_ENGINE_DEPTH,
     val engineThreads: Int = DEFAULT_ENGINE_THREADS,
     val orientationMode: OrientationMode = OrientationMode.AUTO,
-    val cpuUsageMode: CpuUsageMode = CpuUsageMode.BALANCED
+    val cpuUsageMode: CpuUsageMode = CpuUsageMode.BALANCED,
+    val sideToMove: FenPosition.Side = FenPosition.Side.WHITE
 ) {
     val effectiveIntervalMs: Long
         get() = maxOf(recognitionIntervalMs, cpuUsageMode.minIntervalMs)
@@ -93,6 +94,7 @@ class AppSettingsRepository(context: Context) {
         val threads = prefs.getInt(KEY_ENGINE_THREADS, AppSettings.DEFAULT_ENGINE_THREADS)
         val orientName = prefs.getString(KEY_ORIENTATION_MODE, OrientationMode.AUTO.name)
         val cpuName = prefs.getString(KEY_CPU_USAGE_MODE, CpuUsageMode.BALANCED.name)
+        val sideName = prefs.getString(KEY_SIDE_TO_MOVE, FenPosition.Side.WHITE.name)
 
         return sanitize(
             AppSettings(
@@ -103,7 +105,9 @@ class AppSettingsRepository(context: Context) {
                 orientationMode = OrientationMode.entries.firstOrNull { it.name == orientName }
                     ?: OrientationMode.AUTO,
                 cpuUsageMode = CpuUsageMode.entries.firstOrNull { it.name == cpuName }
-                    ?: CpuUsageMode.BALANCED
+                    ?: CpuUsageMode.BALANCED,
+                sideToMove = FenPosition.Side.entries.firstOrNull { it.name == sideName }
+                    ?: FenPosition.Side.WHITE
             )
         )
     }
@@ -116,6 +120,7 @@ class AppSettingsRepository(context: Context) {
             .putInt(KEY_ENGINE_THREADS, value.engineThreads)
             .putString(KEY_ORIENTATION_MODE, value.orientationMode.name)
             .putString(KEY_CPU_USAGE_MODE, value.cpuUsageMode.name)
+            .putString(KEY_SIDE_TO_MOVE, value.sideToMove.name)
             .apply()
     }
 
@@ -148,5 +153,6 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_ENGINE_THREADS = "engine_threads"
         private const val KEY_ORIENTATION_MODE = "orientation_mode"
         private const val KEY_CPU_USAGE_MODE = "cpu_usage_mode"
+        private const val KEY_SIDE_TO_MOVE = "side_to_move"
     }
 }
