@@ -6,6 +6,7 @@ import com.chessvision.app.core.SquareContent
 import com.chessvision.app.engine.ChessEngine
 import com.chessvision.app.engine.EngineStatus
 import com.chessvision.app.engine.EvaluationScore
+import com.chessvision.app.engine.UciMove
 import com.chessvision.app.recognition.BoardCorners
 import com.chessvision.app.recognition.RecognitionIssue
 import com.chessvision.app.recognition.RecognitionResult
@@ -225,6 +226,108 @@ class ChessEngineTest {
         val next = engine.analyze(FenPosition.STARTING_POSITION.value, depth = 8)
         assertTrue(next.isSuccess)
         assertEquals("d2d4", next.getOrThrow().bestMove)
+
+        engine.close()
+    }
+
+    @Test
+    fun `analyze with multiPv sends setoption and parses ranked candidates with softmax percentages`() = runTest {
+        val logFile = tempFolder.newFile("uci_commands.log")
+        val script = tempFolder.newFile("multipv_stockfish.sh")
+        script.writeText(
+            """
+            #!/bin/sh
+            multipv=1
+            while IFS= read -r line; do
+              echo "${'$'}line" >> "${logFile.absolutePath}"
+              case "${'$'}line" in
+                uci)
+                  echo "uciok"
+                  ;;
+                isready)
+                  echo "readyok"
+                  ;;
+                "setoption name MultiPV value "*)
+                  multipv=${'$'}{line##*value }
+                  ;;
+                go*)
+                  if [ "${'$'}multipv" = "3" ]; then
+                    echo "info depth 7 multipv 1 score cp 40 pv e2e4 e7e5"
+                    echo "info depth 7 multipv 2 score cp 20 pv d2d4 d7d5"
+                    echo "info depth 7 multipv 3 score cp -10 pv g1f3 d7d5"
+                    echo "info depth 8 currmove e2e4 currmovenumber 1"
+                    echo "info depth 8 seldepth 12 multipv 1 score cp 90 pv e7e8q g8f6"
+                    echo "info depth 8 seldepth 11 multipv 2 score cp 35 pv d2d4 d7d5 c2c4"
+                    echo "info depth 8 seldepth 10 multipv 3 score cp -20 pv c2c4 e7e5"
+                    echo "bestmove e7e8q ponder g8f6"
+                  else
+                    echo "info depth 8 score cp 90 pv e7e8q g8f6"
+                    echo "bestmove e7e8q ponder g8f6"
+                  fi
+                  ;;
+                quit)
+                  exit 0
+                  ;;
+              esac
+            done
+            """.trimIndent() + "\n"
+        )
+        script.setExecutable(true)
+
+        val engine = ChessEngine(script)
+        assertTrue(engine.initialize().isSuccess)
+
+        val result = engine.analyze(
+            fen = FenPosition.SAMPLE_ANALYSIS_POSITION.value,
+            depth = 8,
+            multiPv = 3
+        )
+        assertTrue(result.isSuccess)
+        val analysis = result.getOrThrow()
+
+        assertEquals("e7e8q", analysis.bestMove)
+        assertEquals(8, analysis.depth)
+        assertEquals(3, analysis.candidates.size)
+        assertEquals(100, analysis.candidates.sumOf { it.percentage })
+
+        val c1 = analysis.candidates[0]
+        val c2 = analysis.candidates[1]
+        val c3 = analysis.candidates[2]
+        assertEquals(UciMove("e7", "e8", 'q'), c1.move)
+        assertEquals(EvaluationScore.Centipawns(90), c1.score)
+        assertEquals(listOf("e7e8q", "g8f6"), c1.pv)
+        assertEquals(1, c1.multipv)
+
+        assertEquals(UciMove("d2", "d4", null), c2.move)
+        assertEquals(EvaluationScore.Centipawns(35), c2.score)
+        assertEquals(2, c2.multipv)
+
+        assertEquals(UciMove("c2", "c4", null), c3.move)
+        assertEquals(EvaluationScore.Centipawns(-20), c3.score)
+        assertEquals(3, c3.multipv)
+
+        assertTrue(c1.percentage > c2.percentage && c2.percentage > c3.percentage)
+
+        // Switching back to single PV sends MultiPV 1
+        val singleResult = engine.analyze(FenPosition.SAMPLE_ANALYSIS_POSITION.value, depth = 8, multiPv = 1)
+        assertTrue(singleResult.isSuccess)
+        assertEquals(1, singleResult.getOrThrow().candidates.size)
+        assertEquals(100, singleResult.getOrThrow().candidates.first().percentage)
+
+        val sentCommands = logFile.readLines()
+        assertTrue(sentCommands.contains("setoption name MultiPV value 3"))
+        assertTrue(sentCommands.contains("setoption name MultiPV value 1"))
+
+        engine.close()
+    }
+
+    @Test
+    fun `analyze rejects out-of-range multiPv`() = runTest {
+        val engine = ChessEngine(createFakeUciEngineScript())
+        assertTrue(engine.initialize().isSuccess)
+
+        assertTrue(engine.analyze(FenPosition.SAMPLE_ANALYSIS_POSITION.value, depth = 8, multiPv = 0).isFailure)
+        assertTrue(engine.analyze(FenPosition.SAMPLE_ANALYSIS_POSITION.value, depth = 8, multiPv = 99).isFailure)
 
         engine.close()
     }

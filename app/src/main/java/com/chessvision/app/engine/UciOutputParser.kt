@@ -15,6 +15,7 @@ object UciOutputParser {
         if (tokens.firstOrNull() != "info") return null
 
         var depth: Int? = null
+        var multipv = 1
         var score: EvaluationScore? = null
         var pv: List<String> = emptyList()
 
@@ -24,6 +25,13 @@ object UciOutputParser {
                 "string" -> return null
                 "depth" -> {
                     depth = tokens.getOrNull(i + 1)?.toIntOrNull()
+                    i += 2
+                }
+                "multipv" -> {
+                    val parsed = tokens.getOrNull(i + 1)?.toIntOrNull()
+                    if (parsed != null && parsed >= 1) {
+                        multipv = parsed
+                    }
                     i += 2
                 }
                 "score" -> {
@@ -47,7 +55,7 @@ object UciOutputParser {
         }
 
         val resolvedDepth = depth ?: return null
-        return UciInfo(depth = resolvedDepth, score = score, pv = pv)
+        return UciInfo(depth = resolvedDepth, score = score, pv = pv, multipv = multipv)
     }
 
     /**
