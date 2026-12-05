@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">ChessVision</string>
+    <string name="start_analysis">Start Analysis</string>
+    <string name="settings">Settings</string>
+    <string name="engine_offline">Engine Offline</string>
+    <string name="board_placeholder_label">8×8 Board Placeholder</string>
+</resources>
