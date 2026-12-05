@@ -29,6 +29,7 @@ import com.chessvision.app.core.AppSettingsRepository
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.core.FenPosition
 import com.chessvision.app.core.OrientationMode
+import com.chessvision.app.core.TurnMode
 import com.chessvision.app.engine.ChessEngine
 import com.chessvision.app.engine.EngineStatus
 import com.chessvision.app.runtime.ChessVisionRuntime
@@ -77,6 +78,7 @@ class OverlayService : Service() {
 
     private var isAnalyzing: Boolean = false
     private var lastDetectedOrientation: BoardOrientation = BoardOrientation.WHITE_BOTTOM
+    private var lastResolvedSide: FenPosition.Side = FenPosition.Side.WHITE
     private var currentOverlayData: MoveOverlayData? = null
     private var displayListener: DisplayManager.DisplayListener? = null
 
@@ -182,13 +184,14 @@ class OverlayService : Service() {
             }
         }
 
-        val bubbleSizePx = (FloatingBubbleView.BUBBLE_SIZE_DP * density).roundToInt()
+        val bubbleWidthPx = (FloatingBubbleView.BUBBLE_WIDTH_DP * density).roundToInt()
+        val bubbleHeightPx = (FloatingBubbleView.BUBBLE_HEIGHT_DP * density).roundToInt()
         val marginPx = (16 * density).roundToInt()
         val initialPos = OverlayWindowBounds.clampBubblePosition(
-            x = screenW - bubbleSizePx - marginPx,
+            x = screenW - bubbleWidthPx - marginPx,
             y = screenH / 3,
-            bubbleWidth = bubbleSizePx,
-            bubbleHeight = bubbleSizePx,
+            bubbleWidth = bubbleWidthPx,
+            bubbleHeight = bubbleHeightPx,
             screenWidth = screenW,
             screenHeight = screenH
         )
@@ -222,8 +225,8 @@ class OverlayService : Service() {
                 val lp = bubbleParams ?: return@FloatingBubbleView
                 val targetView = bubbleView ?: return@FloatingBubbleView
                 val (w, h) = currentScreenSize()
-                val bw = if (targetView.width > 0) targetView.width else bubbleSizePx
-                val bh = if (targetView.height > 0) targetView.height else bubbleSizePx
+                val bw = if (targetView.width > 0) targetView.width else bubbleWidthPx
+                val bh = if (targetView.height > 0) targetView.height else bubbleHeightPx
                 val clamped = OverlayWindowBounds.clampBubblePosition(
                     x = dragOriginX + dx,
                     y = dragOriginY + dy,
@@ -335,18 +338,22 @@ class OverlayService : Service() {
             }
 
             val settings = settingsRepository.settings.value
-            val recognition = runtime.recognitionMutex.withLock {
+            val initialSide = settings.turnMode.resolveSide(lastDetectedOrientation)
+            val rawRecognition = runtime.recognitionMutex.withLock {
                 if (!runtime.recognizer.isReady()) {
                     runtime.recognizer.warmUp(settings.cpuUsageMode.onnxThreads)
                 }
                 frame.consume { bitmap ->
                     runtime.recognizer.recognize(
                         bitmap = bitmap,
-                        sideToMove = settings.sideToMove,
+                        sideToMove = initialSide,
                         confidenceThreshold = settings.confidenceThreshold,
                         orientationMode = settings.orientationMode
                     )
                 }
+            }
+            val recognition = rawRecognition?.let {
+                OverlayTurnResolver.applyTurn(it, settings.turnMode)
             }
 
             val validRec = when (val outcome = OverlayAnalysisValidator.validate(recognition)) {
@@ -356,6 +363,9 @@ class OverlayService : Service() {
                 }
                 is OverlayValidationOutcome.Valid -> outcome.recognition
             }
+
+            lastDetectedOrientation = validRec.orientation
+            lastResolvedSide = validRec.fen.sideToMove
 
             if (!ensureEngineReady(settings.engineThreads)) {
                 return
@@ -374,7 +384,6 @@ class OverlayService : Service() {
                     return@onSuccess
                 }
 
-                lastDetectedOrientation = validRec.orientation
                 val (screenW, screenH) = currentScreenSize()
                 val data = MoveOverlayData(
                     candidates = candidates,
@@ -388,6 +397,9 @@ class OverlayService : Service() {
                 currentOverlayData = data
                 arrowsView?.setOverlayData(data)
                 arrowsView?.visibility = View.VISIBLE
+                showShortToast(
+                    OverlayTurnResolver.formatTurnLabel(validRec.fen.sideToMove, settings.turnMode)
+                )
             }.onFailure { err ->
                 showShortToast(err.message ?: "Analisis Stockfish gagal.")
             }
@@ -503,8 +515,8 @@ class OverlayService : Service() {
                 flipOrientation()
                 dismissQuickMenu()
             },
-            onToggleSideToMove = {
-                toggleSideToMove()
+            onSelectTurnMode = { mode ->
+                selectTurnMode(mode)
                 dismissQuickMenu()
             },
             onClearArrows = {
@@ -520,7 +532,7 @@ class OverlayService : Service() {
         menu.updateState(
             orientationMode = currentSettings.orientationMode,
             effectiveOrientation = resolveEffectiveOrientation(),
-            sideToMove = currentSettings.sideToMove,
+            turnMode = currentSettings.turnMode,
             arrowsVisible = arrowsView?.visibility == View.VISIBLE
         )
 
@@ -603,17 +615,16 @@ class OverlayService : Service() {
         showShortToast("Orientasi: $label. Tap bubble untuk analisis.")
     }
 
-    private fun toggleSideToMove() {
-        val currentSide = settingsRepository.settings.value.sideToMove
-        val nextSide = if (currentSide == FenPosition.Side.WHITE) {
-            FenPosition.Side.BLACK
-        } else {
-            FenPosition.Side.WHITE
-        }
-        settingsRepository.update { it.copy(sideToMove = nextSide) }
+    private fun selectTurnMode(mode: TurnMode) {
+        settingsRepository.update { it.copy(turnMode = mode) }
+        lastResolvedSide = mode.resolveSide(resolveEffectiveOrientation())
         clearArrows()
-        val label = if (nextSide == FenPosition.Side.WHITE) "Putih" else "Hitam"
-        showShortToast("Giliran jalan: $label. Tap bubble untuk analisis.")
+        val msg = when (mode) {
+            TurnMode.AUTO -> "Giliran: Otomatis (ikuti sisi bawah papan)"
+            TurnMode.WHITE -> "Giliran: Putih"
+            TurnMode.BLACK -> "Giliran: Hitam"
+        }
+        showShortToast(msg)
     }
 
     private fun clearArrows() {
@@ -633,16 +644,26 @@ class OverlayService : Service() {
 
     private fun syncUiState() {
         val currentSettings = settingsRepository.settings.value
+        val effectiveSide = when (currentSettings.turnMode) {
+            TurnMode.AUTO -> if (currentOverlayData != null) {
+                lastResolvedSide
+            } else {
+                currentSettings.turnMode.resolveSide(resolveEffectiveOrientation())
+            }
+            TurnMode.WHITE -> FenPosition.Side.WHITE
+            TurnMode.BLACK -> FenPosition.Side.BLACK
+        }
         val arrowsShown = arrowsView?.visibility == View.VISIBLE && currentOverlayData != null
         bubbleView?.updateState(
             analyzing = isAnalyzing,
             arrowsVisible = arrowsShown,
-            turn = currentSettings.sideToMove
+            turn = effectiveSide,
+            mode = currentSettings.turnMode
         )
         quickMenuView?.updateState(
             orientationMode = currentSettings.orientationMode,
             effectiveOrientation = resolveEffectiveOrientation(),
-            sideToMove = currentSettings.sideToMove,
+            turnMode = currentSettings.turnMode,
             arrowsVisible = arrowsShown
         )
     }

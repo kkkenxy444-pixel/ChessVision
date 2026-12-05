@@ -10,24 +10,25 @@ import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.chessvision.app.core.BoardOrientation
-import com.chessvision.app.core.FenPosition
 import com.chessvision.app.core.OrientationMode
+import com.chessvision.app.core.TurnMode
 import kotlin.math.roundToInt
 
 /**
  * Compact popup menu shown when the user long-presses the floating bubble.
+ * Provides orientation flip, 3-way turn selection (Otomatis / Putih / Hitam), clear arrows, and close.
  */
 class OverlayQuickMenuView(
     context: Context,
     private val onFlipOrientation: () -> Unit,
-    private val onToggleSideToMove: () -> Unit,
+    private val onSelectTurnMode: (TurnMode) -> Unit,
     private val onClearArrows: () -> Unit,
     private val onCloseOverlay: () -> Unit
 ) : LinearLayout(context) {
 
     private val density = resources.displayMetrics.density
     private val orientationButton: TextView
-    private val turnButton: TextView
+    private val turnButtons: Map<TurnMode, TextView>
     private val clearArrowsButton: TextView
 
     init {
@@ -53,7 +54,39 @@ class OverlayQuickMenuView(
         addView(titleView)
 
         orientationButton = createMenuItem("") { onFlipOrientation() }
-        turnButton = createMenuItem("") { onToggleSideToMove() }
+
+        val turnLabelView = TextView(context).apply {
+            text = "Giliran jalan"
+            setTextColor(Color.rgb(139, 148, 158))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(dp(8), dp(6), dp(8), dp(4))
+        }
+        val turnRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            setPadding(dp(4), 0, dp(4), dp(6))
+        }
+        val createdTurnButtons = LinkedHashMap<TurnMode, TextView>()
+        TurnMode.entries.forEachIndexed { index, mode ->
+            val chip = TextView(context).apply {
+                text = mode.label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onSelectTurnMode(mode) }
+                layoutParams = LayoutParams(
+                    LayoutParams.WRAP_CONTENT,
+                    LayoutParams.WRAP_CONTENT
+                ).apply {
+                    if (index > 0) marginStart = dp(6)
+                }
+            }
+            createdTurnButtons[mode] = chip
+            turnRow.addView(chip)
+        }
+        turnButtons = createdTurnButtons
+
         clearArrowsButton = createMenuItem("Hapus Panah") { onClearArrows() }
         val closeButton = createMenuItem("Tutup Overlay", Color.rgb(248, 113, 113)) {
             onCloseOverlay()
@@ -61,7 +94,8 @@ class OverlayQuickMenuView(
 
         addView(orientationButton)
         addView(createDivider())
-        addView(turnButton)
+        addView(turnLabelView)
+        addView(turnRow)
         addView(createDivider())
         addView(clearArrowsButton)
         addView(createDivider())
@@ -71,7 +105,7 @@ class OverlayQuickMenuView(
     fun updateState(
         orientationMode: OrientationMode,
         effectiveOrientation: BoardOrientation,
-        sideToMove: FenPosition.Side,
+        turnMode: TurnMode,
         arrowsVisible: Boolean
     ) {
         val orientLabel = when (orientationMode) {
@@ -85,8 +119,23 @@ class OverlayQuickMenuView(
         }
         orientationButton.text = "Flip: $orientLabel"
 
-        val turnLabel = if (sideToMove == FenPosition.Side.WHITE) "Putih" else "Hitam"
-        turnButton.text = "Giliran: $turnLabel"
+        turnButtons.forEach { (mode, chip) ->
+            val selected = mode == turnMode
+            chip.background = GradientDrawable().apply {
+                setColor(
+                    if (selected) Color.rgb(37, 99, 235) else Color.rgb(31, 38, 48)
+                )
+                cornerRadius = dp(8).toFloat()
+                setStroke(
+                    dp(1),
+                    if (selected) Color.rgb(96, 165, 250) else Color.rgb(43, 50, 61)
+                )
+            }
+            chip.setTextColor(
+                if (selected) Color.WHITE else Color.rgb(180, 189, 200)
+            )
+            chip.setTypeface(Typeface.DEFAULT, if (selected) Typeface.BOLD else Typeface.NORMAL)
+        }
 
         clearArrowsButton.visibility = if (arrowsVisible) View.VISIBLE else View.GONE
     }
@@ -102,7 +151,7 @@ class OverlayQuickMenuView(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.DEFAULT
             gravity = Gravity.CENTER_VERTICAL
-            minWidth = dp(164)
+            minWidth = dp(200)
             setPadding(dp(10), dp(9), dp(10), dp(9))
             isClickable = true
             isFocusable = true

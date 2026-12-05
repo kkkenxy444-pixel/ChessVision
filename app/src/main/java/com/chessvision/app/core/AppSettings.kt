@@ -16,6 +16,25 @@ enum class OrientationMode(val label: String) {
 }
 
 /**
+ * Strategy for choosing active side to move during board analysis.
+ */
+enum class TurnMode(val label: String) {
+    AUTO("Otomatis"),
+    WHITE("Putih"),
+    BLACK("Hitam");
+
+    fun resolveSide(orientation: BoardOrientation): FenPosition.Side = when (this) {
+        AUTO -> if (orientation == BoardOrientation.BLACK_BOTTOM) {
+            FenPosition.Side.BLACK
+        } else {
+            FenPosition.Side.WHITE
+        }
+        WHITE -> FenPosition.Side.WHITE
+        BLACK -> FenPosition.Side.BLACK
+    }
+}
+
+/**
  * CPU throttling preset governing ONNX thread budget and effective frame cadence.
  */
 enum class CpuUsageMode(
@@ -38,7 +57,7 @@ data class AppSettings(
     val engineThreads: Int = DEFAULT_ENGINE_THREADS,
     val orientationMode: OrientationMode = OrientationMode.AUTO,
     val cpuUsageMode: CpuUsageMode = CpuUsageMode.BALANCED,
-    val sideToMove: FenPosition.Side = FenPosition.Side.WHITE
+    val turnMode: TurnMode = TurnMode.AUTO
 ) {
     val effectiveIntervalMs: Long
         get() = maxOf(recognitionIntervalMs, cpuUsageMode.minIntervalMs)
@@ -94,7 +113,7 @@ class AppSettingsRepository(context: Context) {
         val threads = prefs.getInt(KEY_ENGINE_THREADS, AppSettings.DEFAULT_ENGINE_THREADS)
         val orientName = prefs.getString(KEY_ORIENTATION_MODE, OrientationMode.AUTO.name)
         val cpuName = prefs.getString(KEY_CPU_USAGE_MODE, CpuUsageMode.BALANCED.name)
-        val sideName = prefs.getString(KEY_SIDE_TO_MOVE, FenPosition.Side.WHITE.name)
+        val turnName = prefs.getString(KEY_TURN_MODE, TurnMode.AUTO.name)
 
         return sanitize(
             AppSettings(
@@ -106,8 +125,8 @@ class AppSettingsRepository(context: Context) {
                     ?: OrientationMode.AUTO,
                 cpuUsageMode = CpuUsageMode.entries.firstOrNull { it.name == cpuName }
                     ?: CpuUsageMode.BALANCED,
-                sideToMove = FenPosition.Side.entries.firstOrNull { it.name == sideName }
-                    ?: FenPosition.Side.WHITE
+                turnMode = TurnMode.entries.firstOrNull { it.name == turnName }
+                    ?: TurnMode.AUTO
             )
         )
     }
@@ -120,7 +139,7 @@ class AppSettingsRepository(context: Context) {
             .putInt(KEY_ENGINE_THREADS, value.engineThreads)
             .putString(KEY_ORIENTATION_MODE, value.orientationMode.name)
             .putString(KEY_CPU_USAGE_MODE, value.cpuUsageMode.name)
-            .putString(KEY_SIDE_TO_MOVE, value.sideToMove.name)
+            .putString(KEY_TURN_MODE, value.turnMode.name)
             .apply()
     }
 
@@ -153,6 +172,6 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_ENGINE_THREADS = "engine_threads"
         private const val KEY_ORIENTATION_MODE = "orientation_mode"
         private const val KEY_CPU_USAGE_MODE = "cpu_usage_mode"
-        private const val KEY_SIDE_TO_MOVE = "side_to_move"
+        private const val KEY_TURN_MODE = "turn_mode"
     }
 }

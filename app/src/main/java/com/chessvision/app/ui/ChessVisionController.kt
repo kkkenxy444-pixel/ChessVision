@@ -13,10 +13,12 @@ import com.chessvision.app.core.BoardSnapshot
 import com.chessvision.app.core.FenComposer
 import com.chessvision.app.core.FenPosition
 import com.chessvision.app.core.SquareContent
+import com.chessvision.app.core.TurnMode
 import com.chessvision.app.engine.ChessEngine
 import com.chessvision.app.engine.EngineAnalysis
 import com.chessvision.app.engine.EngineStatus
 import com.chessvision.app.overlay.OverlayService
+import com.chessvision.app.overlay.OverlayTurnResolver
 import com.chessvision.app.recognition.BoardRecognizer
 import com.chessvision.app.recognition.ChessBoardRecognizer
 import com.chessvision.app.recognition.FrameStabilizer
@@ -88,7 +90,7 @@ class ChessVisionController(
         recognitionResult = null,
         activeFen = FenPosition.SAMPLE_ANALYSIS_POSITION,
         isSamplePosition = true,
-        sideToMove = settingsRepository.settings.value.sideToMove,
+        sideToMove = settingsRepository.settings.value.turnMode.resolveSide(BoardOrientation.WHITE_BOTTOM),
         sampleOrientation = BoardOrientation.WHITE_BOTTOM
     )
     private val editorManager = BoardEditorManager(initialSnapshot)
@@ -96,7 +98,7 @@ class ChessVisionController(
     private val _uiState = MutableStateFlow(
         ChessVisionUiState(
             settings = settingsRepository.settings.value,
-            sideToMove = settingsRepository.settings.value.sideToMove
+            sideToMove = settingsRepository.settings.value.turnMode.resolveSide(BoardOrientation.WHITE_BOTTOM)
         )
     )
     val uiState: StateFlow<ChessVisionUiState> = _uiState.asStateFlow()
@@ -117,14 +119,16 @@ class ChessVisionController(
                 (recognizer as? ChessBoardRecognizer)?.configureThreads(settings.cpuUsageMode.onnxThreads)
                 chessEngine.configureThreads(settings.engineThreads)
                 _uiState.update { state ->
+                    val effectiveOrientation = state.recognitionResult?.orientation ?: state.sampleOrientation
+                    val resolvedTurn = settings.turnMode.resolveSide(effectiveOrientation)
                     val revalidatedRec = state.recognitionResult?.let { rec ->
                         val withThreshold = RecognitionPostProcessor.revalidateWithThreshold(
                             rec,
                             settings.confidenceThreshold
                         )
-                        if (settings.sideToMove != state.sideToMove) {
+                        if (resolvedTurn != state.sideToMove) {
                             withThreshold.copy(
-                                fen = FenComposer.composeFen(withThreshold.placement, settings.sideToMove)
+                                fen = FenComposer.composeFen(withThreshold.placement, resolvedTurn)
                             )
                         } else {
                             withThreshold
@@ -133,14 +137,14 @@ class ChessVisionController(
                     if (revalidatedRec != null) {
                         stabilizer.updateManually(revalidatedRec)
                     }
-                    val updatedFen = if (settings.sideToMove != state.sideToMove) {
-                        revalidatedRec?.fen ?: FenComposer.composeFen(state.activeFen.placement, settings.sideToMove)
+                    val updatedFen = if (resolvedTurn != state.sideToMove) {
+                        revalidatedRec?.fen ?: FenComposer.composeFen(state.activeFen.placement, resolvedTurn)
                     } else {
                         state.activeFen
                     }
                     state.copy(
                         settings = settings,
-                        sideToMove = settings.sideToMove,
+                        sideToMove = resolvedTurn,
                         recognitionResult = revalidatedRec,
                         activeFen = updatedFen
                     )
@@ -363,7 +367,9 @@ class ChessVisionController(
                 )
 
                 val previousPlacement = _uiState.value.recognitionResult?.placement
-                val nextResult = outcome.activeResult
+                val nextResult = outcome.activeResult?.let {
+                    OverlayTurnResolver.applyTurn(it, settings.turnMode)
+                }
                 val placementChanged = nextResult != null && nextResult.placement != previousPlacement
 
                 if (nextResult != null && (forceAccept || placementChanged || !editorManager.hasManualEdits)) {
@@ -385,6 +391,7 @@ class ChessVisionController(
                         recognitionStatus = outcome.message,
                         recognitionResult = nextResult,
                         activeFen = nextResult?.fen ?: state.activeFen,
+                        sideToMove = nextResult?.fen?.sideToMove ?: state.sideToMove,
                         isSamplePosition = nextResult == null && state.isSamplePosition,
                         canUndoEdit = editorManager.canUndo,
                         hasManualEdits = editorManager.hasManualEdits,
@@ -470,11 +477,15 @@ class ChessVisionController(
         val threshold = state.settings.confidenceThreshold
         val current = state.recognitionResult
         if (current != null) {
-            val flipped = RecognitionPostProcessor.flipResultOrientation(current, threshold)
+            val flipped = OverlayTurnResolver.applyTurn(
+                RecognitionPostProcessor.flipResultOrientation(current, threshold),
+                state.settings.turnMode
+            )
             stabilizer.updateManually(flipped)
             val nextSnapshot = snapshotFromState(state).copy(
                 recognitionResult = flipped,
-                activeFen = flipped.fen
+                activeFen = flipped.fen,
+                sideToMove = flipped.fen.sideToMove
             )
             if (!editorManager.hasManualEdits) {
                 editorManager.setBaseline(nextSnapshot)
@@ -483,6 +494,7 @@ class ChessVisionController(
                 s.copy(
                     recognitionResult = flipped,
                     activeFen = flipped.fen,
+                    sideToMove = flipped.fen.sideToMove,
                     analysisResult = null,
                     analysisError = null,
                     selectedSquareIndex = s.selectedSquareIndex?.let { 63 - it },
@@ -496,7 +508,13 @@ class ChessVisionController(
                 } else {
                     BoardOrientation.WHITE_BOTTOM
                 }
-                s.copy(sampleOrientation = nextOrientation)
+                val resolvedTurn = s.settings.turnMode.resolveSide(nextOrientation)
+                val updatedFen = FenComposer.composeFen(s.activeFen.placement, resolvedTurn)
+                s.copy(
+                    sampleOrientation = nextOrientation,
+                    sideToMove = resolvedTurn,
+                    activeFen = updatedFen
+                )
             }
         }
     }
@@ -507,7 +525,8 @@ class ChessVisionController(
         } else {
             FenPosition.Side.WHITE
         }
-        settingsRepository.update { it.copy(sideToMove = nextTurn) }
+        val nextMode = if (nextTurn == FenPosition.Side.WHITE) TurnMode.WHITE else TurnMode.BLACK
+        settingsRepository.update { it.copy(turnMode = nextMode) }
         _uiState.update { state ->
             val updatedRec = state.recognitionResult?.let { rec ->
                 val recomposed = FenComposer.composeFen(rec.placement, nextTurn)

@@ -3,6 +3,7 @@ package com.chessvision.app
 import com.chessvision.app.core.AppSettings
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.core.FenPosition
+import com.chessvision.app.core.TurnMode
 import com.chessvision.app.overlay.OverlayAnalysisValidator
 import com.chessvision.app.overlay.OverlayValidationOutcome
 import com.chessvision.app.recognition.BoardCorners
@@ -89,11 +90,11 @@ class OverlayAnalysisValidatorTest {
     }
 
     @Test
-    fun `app settings defaults to white side to move and supports black toggle`() {
+    fun `app settings defaults to automatic turn mode and supports manual overrides`() {
         val defaults = AppSettings()
-        assertEquals(FenPosition.Side.WHITE, defaults.sideToMove)
+        assertEquals(TurnMode.AUTO, defaults.turnMode)
 
-        val blackTurn = defaults.copy(sideToMove = FenPosition.Side.BLACK)
-        assertEquals(FenPosition.Side.BLACK, blackTurn.sideToMove)
+        val blackTurn = defaults.copy(turnMode = TurnMode.BLACK)
+        assertEquals(TurnMode.BLACK, blackTurn.turnMode)
     }
 }
