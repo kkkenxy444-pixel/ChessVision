@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -39,6 +40,10 @@ class ChessVisionRuntime private constructor(context: Context) {
     private val initScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var initStarted = false
 
+    fun setModelError(message: String?) {
+        _modelError.value = message
+    }
+
     fun ensureInitialized() {
         synchronized(this) {
             if (initStarted && chessEngine.status.value != EngineStatus.ERROR) {
@@ -50,18 +55,23 @@ class ChessVisionRuntime private constructor(context: Context) {
         initScope.launch {
             val status = chessEngine.status.value
             if (status == EngineStatus.OFFLINE || status == EngineStatus.ERROR) {
-                chessEngine.initialize(threads = settings.engineThreads)
+                chessEngine.initialize(
+                    threads = settings.engineThreads,
+                    multiPv = ChessEngine.OVERLAY_MULTI_PV
+                )
             }
         }
         initScope.launch {
-            if (!recognizer.isReady()) {
-                try {
-                    recognizer.warmUp(settings.cpuUsageMode.onnxThreads)
-                    _modelError.value = null
-                } catch (e: ModelLoadException) {
-                    _modelError.value = e.message
-                } catch (t: Throwable) {
-                    _modelError.value = t.message ?: "Failed to initialize offline recognition model."
+            recognitionMutex.withLock {
+                if (!recognizer.isReady()) {
+                    try {
+                        recognizer.warmUp(settings.cpuUsageMode.onnxThreads)
+                        _modelError.value = null
+                    } catch (e: ModelLoadException) {
+                        _modelError.value = e.message
+                    } catch (t: Throwable) {
+                        _modelError.value = t.message ?: "Failed to initialize offline recognition model."
+                    }
                 }
             }
         }

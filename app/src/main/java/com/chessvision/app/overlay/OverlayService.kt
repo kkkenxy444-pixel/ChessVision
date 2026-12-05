@@ -72,6 +72,7 @@ class OverlayService : Service() {
     private var runtimeAcquired = false
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var analysisJob: Job? = null
+    private var prewarmJob: Job? = null
     private var settingsObserverJob: Job? = null
 
     private var arrowsView: MoveArrowsOverlayView? = null
@@ -163,6 +164,7 @@ class OverlayService : Service() {
                     registerDisplayListener()
                 }
                 _isRunning.value = true
+                startPrewarmInBackground()
                 return START_NOT_STICKY
             }
             else -> {
@@ -179,6 +181,8 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        activeAnalysisRunId++
+        prewarmJob?.cancel()
         analysisJob?.cancel()
         settingsObserverJob?.cancel()
         serviceScope.cancel()
@@ -893,7 +897,32 @@ class OverlayService : Service() {
         arrowsView = null
     }
 
+    private fun startPrewarmInBackground() {
+        if (prewarmJob?.isActive == true) return
+        val settings = settingsRepository.settings.value
+        prewarmJob = serviceScope.launch(Dispatchers.Default) {
+            val report = OverlayPrewarmer.prewarm(
+                recognitionMutex = runtime.recognitionMutex,
+                isRecognizerReady = { runtime.recognizer.isReady() },
+                warmUpRecognizer = {
+                    runtime.recognizer.warmUp(settings.cpuUsageMode.onnxThreads)
+                },
+                initializeEngine = {
+                    runtime.chessEngine.initialize(
+                        threads = settings.engineThreads,
+                        multiPv = ChessEngine.OVERLAY_MULTI_PV
+                    )
+                },
+                onModelError = { err -> runtime.setModelError(err) },
+                clockMs = { SystemClock.elapsedRealtime() }
+            )
+            Log.d(OverlayTimingTracker.LOG_TAG, report.formatLogMessage())
+        }
+    }
+
     private fun stopOverlayAndSelf() {
+        activeAnalysisRunId++
+        prewarmJob?.cancel()
         analysisJob?.cancel()
         detachAllOverlayWindows()
         _isRunning.value = false
