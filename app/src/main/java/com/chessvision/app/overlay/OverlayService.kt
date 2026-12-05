@@ -48,6 +48,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.math.max
@@ -326,7 +327,11 @@ class OverlayService : Service() {
             OverlayCaptureVisibilityHelper.withOverlaysHiddenForCapture(visibilityTarget) {
                 val settings = settingsRepository.settings.value
                 val outcome = OverlayAnalysisValidator.executeWithSingleRetry { attemptIndex ->
-                    captureAndRecognizeOnce(settings, discardCached = attemptIndex == 0)
+                    captureAndRecognizeOnce(
+                        settings = settings,
+                        discardCached = attemptIndex == 0,
+                        isFinalAttempt = attemptIndex > 0
+                    )
                 } ?: return@withOverlaysHiddenForCapture
 
                 val validRec = when (outcome) {
@@ -389,7 +394,8 @@ class OverlayService : Service() {
 
     private suspend fun captureAndRecognizeOnce(
         settings: AppSettings,
-        discardCached: Boolean
+        discardCached: Boolean,
+        isFinalAttempt: Boolean
     ): OverlayValidationOutcome? {
         val capture = runtime.captureController
         capture.prepareFreshFrame(discardCached = discardCached)
@@ -425,23 +431,38 @@ class OverlayService : Service() {
         }
 
         val initialSide = settings.turnMode.resolveSide(lastDetectedOrientation)
-        val rawRecognition = runtime.recognitionMutex.withLock {
+        return runtime.recognitionMutex.withLock {
             if (!runtime.recognizer.isReady()) {
                 runtime.recognizer.warmUp(settings.cpuUsageMode.onnxThreads)
             }
             frame.consume { bitmap ->
-                runtime.recognizer.recognize(
+                val rawRecognition = runtime.recognizer.recognize(
                     bitmap = bitmap,
                     sideToMove = initialSide,
                     confidenceThreshold = settings.confidenceThreshold,
                     orientationMode = settings.orientationMode
                 )
+                val recognition = rawRecognition?.let {
+                    OverlayTurnResolver.applyTurn(it, settings.turnMode)
+                }
+                val outcome = OverlayAnalysisValidator.validate(recognition)
+                if (settings.saveDebugFrames &&
+                    outcome is OverlayValidationOutcome.Rejected &&
+                    (!outcome.retryable || isFinalAttempt)
+                ) {
+                    withContext(Dispatchers.IO) {
+                        DebugFrameSaver.saveRejectedCapture(
+                            context = applicationContext,
+                            bitmap = bitmap,
+                            recognition = recognition,
+                            rejectionMessage = outcome.message,
+                            settings = settings
+                        )
+                    }
+                }
+                outcome
             }
         }
-        val recognition = rawRecognition?.let {
-            OverlayTurnResolver.applyTurn(it, settings.turnMode)
-        }
-        return OverlayAnalysisValidator.validate(recognition)
     }
 
     private suspend fun ensureEngineReady(threads: Int): Boolean {

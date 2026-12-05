@@ -57,7 +57,8 @@ data class AppSettings(
     val engineThreads: Int = DEFAULT_ENGINE_THREADS,
     val orientationMode: OrientationMode = OrientationMode.AUTO,
     val cpuUsageMode: CpuUsageMode = CpuUsageMode.BALANCED,
-    val turnMode: TurnMode = TurnMode.AUTO
+    val turnMode: TurnMode = TurnMode.AUTO,
+    val saveDebugFrames: Boolean = false
 ) {
     val effectiveIntervalMs: Long
         get() = maxOf(recognitionIntervalMs, cpuUsageMode.minIntervalMs)
@@ -114,6 +115,7 @@ class AppSettingsRepository(context: Context) {
         val orientName = prefs.getString(KEY_ORIENTATION_MODE, OrientationMode.AUTO.name)
         val cpuName = prefs.getString(KEY_CPU_USAGE_MODE, CpuUsageMode.BALANCED.name)
         val turnName = prefs.getString(KEY_TURN_MODE, TurnMode.AUTO.name)
+        val saveDebug = prefs.getBoolean(KEY_SAVE_DEBUG_FRAMES, false)
 
         return sanitize(
             AppSettings(
@@ -126,7 +128,8 @@ class AppSettingsRepository(context: Context) {
                 cpuUsageMode = CpuUsageMode.entries.firstOrNull { it.name == cpuName }
                     ?: CpuUsageMode.BALANCED,
                 turnMode = TurnMode.entries.firstOrNull { it.name == turnName }
-                    ?: TurnMode.AUTO
+                    ?: TurnMode.AUTO,
+                saveDebugFrames = saveDebug
             )
         )
     }
@@ -140,6 +143,7 @@ class AppSettingsRepository(context: Context) {
             .putString(KEY_ORIENTATION_MODE, value.orientationMode.name)
             .putString(KEY_CPU_USAGE_MODE, value.cpuUsageMode.name)
             .putString(KEY_TURN_MODE, value.turnMode.name)
+            .putBoolean(KEY_SAVE_DEBUG_FRAMES, value.saveDebugFrames)
             .apply()
     }
 
@@ -173,5 +177,6 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_ORIENTATION_MODE = "orientation_mode"
         private const val KEY_CPU_USAGE_MODE = "cpu_usage_mode"
         private const val KEY_TURN_MODE = "turn_mode"
+        private const val KEY_SAVE_DEBUG_FRAMES = "save_debug_frames"
     }
 }
