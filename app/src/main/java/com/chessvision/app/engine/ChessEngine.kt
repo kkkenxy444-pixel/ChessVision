@@ -2,12 +2,18 @@ package com.chessvision.app.engine
 
 import android.content.Context
 import com.chessvision.app.core.FenPosition
+import com.chessvision.app.recognition.RecognitionResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -55,13 +61,27 @@ class ChessEngine(
     @Volatile
     private var reader: BufferedReader? = null
 
+    @Volatile
+    private var configuredThreads: Int = 1
+
     /**
      * Starts the Stockfish process and completes the UCI handshake (`uci` -> `uciok`, `isready` -> `readyok`).
      */
-    suspend fun initialize(timeoutMs: Long = DEFAULT_INIT_TIMEOUT_MS): Result<Unit> =
+    suspend fun initialize(
+        threads: Int = configuredThreads,
+        timeoutMs: Long = DEFAULT_INIT_TIMEOUT_MS
+    ): Result<Unit> =
         withContext(ioDispatcher) {
+            val safeThreads = threads.coerceIn(1, MAX_THREADS)
             commandMutex.withLock {
                 if (_status.value == EngineStatus.READY && isProcessAlive()) {
+                    if (configuredThreads != safeThreads) {
+                        runCatching {
+                            withTimeout(DEFAULT_READY_TIMEOUT_MS) {
+                                applyThreadsOptionLocked(safeThreads)
+                            }
+                        }
+                    }
                     return@withLock Result.success(Unit)
                 }
 
@@ -71,7 +91,7 @@ class ChessEngine(
 
                 runCatching {
                     require(binaryFile.exists()) {
-                        "Stockfish binary not found at ${binaryFile.absolutePath}"
+                        "Local Stockfish engine library is unavailable for this device ABI (${binaryFile.name})."
                     }
                     if (!binaryFile.canExecute()) {
                         binaryFile.setExecutable(true)
@@ -89,8 +109,13 @@ class ChessEngine(
                         sendLine("uci")
                         readUntilPrefix("uciok")
 
-                        sendLine("isready")
-                        readUntilPrefix("readyok")
+                        if (safeThreads > 1) {
+                            applyThreadsOptionLocked(safeThreads)
+                        } else {
+                            configuredThreads = 1
+                            sendLine("isready")
+                            readUntilPrefix("readyok")
+                        }
                     }
 
                     _status.value = EngineStatus.READY
@@ -101,11 +126,32 @@ class ChessEngine(
                         throw throwable
                     }
                     cleanupProcessLocked()
-                    _lastError.value = throwable.message ?: "Engine initialization failed."
+                    _lastError.value = throwable.message ?: "Failed to start local Stockfish engine."
                     _status.value = EngineStatus.ERROR
                 }
             }
         }
+
+    /**
+     * Updates Stockfish `Threads` UCI option if the engine is active.
+     */
+    suspend fun configureThreads(threads: Int): Result<Unit> = withContext(ioDispatcher) {
+        val safeThreads = threads.coerceIn(1, MAX_THREADS)
+        commandMutex.withLock {
+            if (!isProcessAlive() || _status.value != EngineStatus.READY) {
+                configuredThreads = safeThreads
+                return@withLock Result.success(Unit)
+            }
+            if (configuredThreads == safeThreads) {
+                return@withLock Result.success(Unit)
+            }
+            runCatching {
+                withTimeout(DEFAULT_READY_TIMEOUT_MS) {
+                    applyThreadsOptionLocked(safeThreads)
+                }
+            }
+        }
+    }
 
     /**
      * Verifies whether the engine process is alive and responds with `readyok`.
@@ -126,6 +172,42 @@ class ChessEngine(
                 }.getOrElse { false }
             }
         }
+
+    /**
+     * Runs a UCI position analysis for a pre-validated [position] up to [depth].
+     */
+    suspend fun analyze(
+        position: FenPosition,
+        depth: Int = DEFAULT_ANALYSIS_DEPTH,
+        timeoutMs: Long = DEFAULT_ANALYSIS_TIMEOUT_MS
+    ): Result<EngineAnalysis> = analyze(position.value, depth, timeoutMs)
+
+    /**
+     * Runs a UCI position analysis for a [RecognitionResult] after verifying plausibility and
+     * review gating. Low-confidence results are blocked unless [allowUnreliable] is true.
+     */
+    suspend fun analyze(
+        recognition: RecognitionResult,
+        depth: Int = DEFAULT_ANALYSIS_DEPTH,
+        timeoutMs: Long = DEFAULT_ANALYSIS_TIMEOUT_MS,
+        allowUnreliable: Boolean = false
+    ): Result<EngineAnalysis> {
+        if (!recognition.plausible) {
+            return Result.failure(
+                IllegalArgumentException(
+                    "Recognized position is not plausible for engine analysis: ${recognition.validationIssues}"
+                )
+            )
+        }
+        if (!recognition.reliable && !allowUnreliable) {
+            return Result.failure(
+                IllegalStateException(
+                    "Recognized position requires review before analysis: ${recognition.validationIssues}"
+                )
+            )
+        }
+        return analyze(recognition.fen.value, depth, timeoutMs)
+    }
 
     /**
      * Runs a UCI position analysis for a validated playable [fen] up to [depth].
@@ -155,45 +237,100 @@ class ChessEngine(
             }
 
             try {
-                val result = withTimeout(timeoutMs) {
-                    sendLine("position fen ${position.value}")
-                    sendLine("go depth $depth")
-
-                    var latestDepth = 0
-                    var latestScore: EvaluationScore? = null
-                    var latestPv: List<String> = emptyList()
-
-                    val currentReader = reader ?: throw IOException("Engine reader is closed.")
-                    while (true) {
-                        val line = currentReader.readLine()
-                            ?: throw IOException("Stockfish process terminated unexpectedly.")
-
-                        UciOutputParser.parseInfo(line)?.let { info ->
-                            if (info.depth >= latestDepth) {
-                                latestDepth = info.depth
-                                if (info.score != null) latestScore = info.score
-                                if (info.pv.isNotEmpty()) latestPv = info.pv
-                            }
-                        }
-
-                        val bestMove = UciOutputParser.parseBestMove(line)
-                        if (bestMove != null) {
-                            return@withTimeout EngineAnalysis(
-                                bestMove = bestMove.first,
-                                ponderMove = bestMove.second,
-                                depth = latestDepth,
-                                score = latestScore,
-                                pv = latestPv,
-                                sideToMove = position.sideToMove
-                            )
+                val result = coroutineScope {
+                    var timedOut = false
+                    val callerJob = coroutineContext.job
+                    val completionHandle = callerJob.invokeOnCompletion { cause ->
+                        if (cause != null && isProcessAlive()) {
+                            runCatching { sendLine("stop") }
                         }
                     }
-                    @Suppress("UNREACHABLE_CODE")
-                    error("Unreachable")
+                    val timeoutWatchdog = launch {
+                        delay(timeoutMs)
+                        timedOut = true
+                        if (isProcessAlive()) {
+                            runCatching { sendLine("stop") }
+                            delay(STOP_GRACE_MS)
+                            if (isProcessAlive()) {
+                                // Force-unblock stalled stdout read if engine ignores stop.
+                                cleanupProcessLocked()
+                            }
+                        }
+                    }
+
+                    try {
+                        sendLine("position fen ${position.value}")
+                        sendLine("go depth $depth")
+
+                        var latestDepth = 0
+                        var latestScore: EvaluationScore? = null
+                        var latestPv: List<String> = emptyList()
+
+                        val currentReader = reader ?: throw IOException("Engine reader is closed.")
+                        while (true) {
+                            val line = try {
+                                currentReader.readLine()
+                            } catch (ioe: IOException) {
+                                if (timedOut) {
+                                    throw IOException("Stockfish analysis timed out after ${timeoutMs}ms.", ioe)
+                                }
+                                throw ioe
+                            } ?: throw IOException(
+                                if (timedOut) {
+                                    "Stockfish analysis timed out after ${timeoutMs}ms."
+                                } else {
+                                    "Stockfish process terminated unexpectedly."
+                                }
+                            )
+
+                            UciOutputParser.parseInfo(line)?.let { info ->
+                                if (info.depth >= latestDepth) {
+                                    latestDepth = info.depth
+                                    if (info.score != null) latestScore = info.score
+                                    if (info.pv.isNotEmpty()) latestPv = info.pv
+                                }
+                            }
+
+                            val bestMove = UciOutputParser.parseBestMove(line)
+                            if (bestMove != null) {
+                                if (timedOut) {
+                                    throw IOException("Stockfish analysis timed out after ${timeoutMs}ms.")
+                                }
+                                return@coroutineScope EngineAnalysis(
+                                    bestMove = bestMove.first,
+                                    ponderMove = bestMove.second,
+                                    depth = latestDepth,
+                                    score = latestScore,
+                                    pv = latestPv,
+                                    sideToMove = position.sideToMove
+                                )
+                            }
+                        }
+                        @Suppress("UNREACHABLE_CODE")
+                        error("Unreachable")
+                    } finally {
+                        timeoutWatchdog.cancel()
+                        completionHandle.dispose()
+                    }
                 }
                 Result.success(result)
             } catch (ce: CancellationException) {
-                runCatching { sendLine("stop") }
+                withContext(NonCancellable) {
+                    if (isProcessAlive()) {
+                        runCatching { sendLine("stop") }
+                        // Verify stdout is cleanly synchronized before releasing commandMutex.
+                        val drained = runCatching {
+                            withTimeout(STOP_GRACE_MS) {
+                                sendLine("isready")
+                                readUntilPrefix("readyok")
+                            }
+                        }.isSuccess
+                        if (!drained) {
+                            cleanupProcessLocked()
+                            _status.value = EngineStatus.OFFLINE
+                        }
+                    }
+                }
                 throw ce
             } catch (t: Throwable) {
                 if (!isProcessAlive()) {
@@ -222,6 +359,13 @@ class ChessEngine(
         cleanupProcessLocked()
         _lastError.value = null
         _status.value = EngineStatus.OFFLINE
+    }
+
+    private fun applyThreadsOptionLocked(threads: Int) {
+        sendLine("setoption name Threads value $threads")
+        sendLine("isready")
+        readUntilPrefix("readyok")
+        configuredThreads = threads
     }
 
     private fun isProcessAlive(): Boolean = process?.isAlive == true
@@ -268,9 +412,11 @@ class ChessEngine(
         const val STOCKFISH_LIB_NAME = "libstockfish.so"
         const val DEFAULT_ANALYSIS_DEPTH = 10
         const val MAX_ANALYSIS_DEPTH = 30
+        const val MAX_THREADS = 4
         const val DEFAULT_INIT_TIMEOUT_MS = 10_000L
         const val DEFAULT_READY_TIMEOUT_MS = 5_000L
         const val DEFAULT_ANALYSIS_TIMEOUT_MS = 30_000L
+        private const val STOP_GRACE_MS = 1_000L
 
         fun forContext(context: Context): ChessEngine {
             val binary = File(context.applicationInfo.nativeLibraryDir, STOCKFISH_LIB_NAME)

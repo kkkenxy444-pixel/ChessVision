@@ -1,108 +1,112 @@
 package com.chessvision.app
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import androidx.lifecycle.lifecycleScope
-import com.chessvision.app.core.FenPosition
-import com.chessvision.app.engine.ChessEngine
-import com.chessvision.app.engine.EngineAnalysis
-import com.chessvision.app.engine.EngineStatus
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.chessvision.app.ui.ChessVisionController
 import com.chessvision.app.ui.home.HomeScreen
 import com.chessvision.app.ui.theme.ChessVisionTheme
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 
 /**
- * Entry point activity hosting the ChessVision Compose UI and managing the local engine lifecycle.
+ * Entry point activity hosting the ChessVision Compose UI and coordinating screen capture,
+ * offline ONNX board recognition, manual board editing, and Stockfish engine lifecycle.
  */
 class MainActivity : ComponentActivity() {
 
-    private lateinit var chessEngine: ChessEngine
-    private var analysisJob: Job? = null
+    private lateinit var controller: ChessVisionController
 
-    private var analysisResult by mutableStateOf<EngineAnalysis?>(null)
-    private var isAnalyzing by mutableStateOf(false)
-    private var analysisError by mutableStateOf<String?>(null)
+    private val screenCaptureLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        controller.onCapturePermissionResult(result.resultCode, result.data)
+    }
 
-    private val sampleFen = FenPosition.SAMPLE_ANALYSIS_POSITION
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        launchScreenCaptureConsent()
+    }
+
+    private val lifecycleObserver = LifecycleEventObserver { _, event ->
+        when (event) {
+            Lifecycle.Event.ON_START -> controller.onForeground()
+            Lifecycle.Event.ON_STOP -> controller.onBackground()
+            else -> Unit
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        chessEngine = ChessEngine.forContext(applicationContext)
-        lifecycleScope.launch {
-            chessEngine.initialize()
-        }
+        controller = ChessVisionController.create(applicationContext)
+        lifecycle.addObserver(lifecycleObserver)
 
         setContent {
-            val engineStatus by chessEngine.status.collectAsState()
-            val engineError by chessEngine.lastError.collectAsState()
+            val uiState by controller.uiState.collectAsState()
 
             ChessVisionTheme {
                 HomeScreen(
-                    engineStatus = engineStatus,
-                    sampleFen = sampleFen,
-                    analysisResult = analysisResult,
-                    isAnalyzing = isAnalyzing,
-                    errorMessage = analysisError ?: engineError,
-                    onStartAnalysisClick = { startSampleAnalysis(engineStatus) },
-                    onStopAnalysisClick = { stopAnalysis() }
+                    uiState = uiState,
+                    onStartCaptureClick = { requestScreenCaptureWithNotificationCheck() },
+                    onStopCaptureClick = { controller.stopCapture() },
+                    onRescanClick = { controller.rescanNow() },
+                    onSquareClick = { idx -> controller.selectSquare(idx) },
+                    onEditSquare = { content -> controller.editSelectedSquare(content) },
+                    onUndoEditClick = { controller.undoEdit() },
+                    onResetEditsClick = { controller.resetEdits() },
+                    onFlipBoardClick = { controller.flipBoardOrientation() },
+                    onToggleSideClick = { controller.toggleSideToMove() },
+                    onUseSampleClick = { controller.useSamplePosition() },
+                    onAnalyzePositionClick = { controller.requestAnalyzePosition() },
+                    onStopAnalysisClick = { controller.stopAnalysis() },
+                    onConfirmUnreliableAnalysis = { controller.confirmAnalyzeUnreliable() },
+                    onDismissReviewDialog = { controller.dismissReviewConfirmation() },
+                    onUpdateSettings = { transform -> controller.updateSettings(transform) },
+                    onResetSettings = { controller.resetSettings() }
                 )
             }
         }
     }
 
-    private fun startSampleAnalysis(currentStatus: EngineStatus) {
-        if (isAnalyzing) return
-        analysisError = null
-
-        analysisJob = lifecycleScope.launch {
-            if (currentStatus != EngineStatus.READY) {
-                val initResult = chessEngine.initialize()
-                if (initResult.isFailure) {
-                    analysisError = initResult.exceptionOrNull()?.message
-                    return@launch
-                }
-            }
-
-            isAnalyzing = true
-            try {
-                val result = chessEngine.analyze(
-                    fen = sampleFen.value,
-                    depth = ChessEngine.DEFAULT_ANALYSIS_DEPTH
-                )
-                result.onSuccess {
-                    analysisResult = it
-                }.onFailure { err ->
-                    analysisError = err.message ?: "Analysis failed."
-                }
-            } finally {
-                isAnalyzing = false
+    private fun requestScreenCaptureWithNotificationCheck() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
             }
         }
+        launchScreenCaptureConsent()
     }
 
-    private fun stopAnalysis() {
-        lifecycleScope.launch {
-            chessEngine.stop()
+    private fun launchScreenCaptureConsent() {
+        runCatching {
+            val intent = controller.createCapturePermissionIntent()
+            screenCaptureLauncher.launch(intent)
+        }.onFailure { throwable ->
+            controller.onCaptureLaunchFailed(
+                throwable.message ?: "Unable to launch system screen capture prompt."
+            )
         }
     }
 
     override fun onDestroy() {
-        analysisJob?.cancel()
-        val engineToClose = chessEngine
-        CoroutineScope(Dispatchers.IO).launch {
-            engineToClose.close()
-        }
+        lifecycle.removeObserver(lifecycleObserver)
+        controller.releaseForDestroy(isChangingConfigurations = isChangingConfigurations)
         super.onDestroy()
     }
 }

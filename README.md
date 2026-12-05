@@ -15,9 +15,18 @@ This repository currently contains the Milestone 1 foundation:
 - Validates FEN positions before sending to the engine and parses `bestmove`, centipawn/mate evaluation (side-to-move perspective), `depth`, and principal variation (`pv`).
 - Displays live engine status (`Engine Offline`, `Engine Initializing`, `Engine Ready`, `Engine Error`) and analysis results using a sample test FEN.
 
+## Complete Pipeline (Screen Capture → Recognition → Stockfish)
+
+- **Screen Capture (`capture/`)**: Official Android `MediaProjection` API with a dedicated `mediaProjection` foreground service (`ScreenCaptureService`), `VirtualDisplay`, `ImageReader`, rotation/resolution adaptation (`DisplayMetricsCompat`), notification stop controls, and staleness/interval throttling (`MediaProjectionScreenCaptureController`).
+- **Core Recognition System (`recognition/` & `core/`)**: Ports **Fenshot**'s board detection (`BoardDetector`), tile extraction (`TileExtractor`), orientation resolution, and FEN composition (`FenComposer`, `FenPosition`, `SquareContent`) into pure Kotlin with temporal `FrameStabilizer` anti-animation gating.
+- **Offline ONNX Inference**: Runs 13-class piece classification via **ONNX Runtime Android** (`com.microsoft.onnxruntime:onnxruntime-android:1.24.3`) using `app/src/main/assets/chess-tiles-v2.onnx` (`1.29 MB`, input `[64, 1024]`, output `[64, 13]`).
+- **Interactive Board & Local Settings (`ui/`)**: 8×8 board displaying recognized pieces, low-confidence square highlights, tap-to-inspect confidence, manual orientation flip, turn toggle, review confirmation before Stockfish analysis, and `SharedPreferences`-persisted settings (`AppSettingsRepository`).
+
 ## License & Attribution
 
-Stockfish 19 is licensed under the GNU General Public License v3.0 (GPL-3.0). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and `app/src/main/assets/STOCKFISH_COPYING.txt` for full license details and source links.
+- **Stockfish 19** is licensed under the GNU General Public License v3.0 (GPL-3.0). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and `app/src/main/assets/STOCKFISH_COPYING.txt`.
+- **Fenshot** (`chess-tiles-v2.onnx` and recognition algorithms) is licensed under the MIT License (Copyright (c) 2026 SORTINO LABS S.R.L. / kibitzo.com), with board detection derived from `Elucidation/tensorflow_chessbot` (MIT). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and `app/src/main/assets/FENSHOT_LICENSE.txt`.
+- **ONNX Runtime Android** is licensed under the MIT License.
 
 ## Requirements
 
