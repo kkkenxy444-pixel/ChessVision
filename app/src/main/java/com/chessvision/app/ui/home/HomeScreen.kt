@@ -65,6 +65,8 @@ fun HomeScreen(
     uiState: ChessVisionUiState,
     onStartCaptureClick: () -> Unit,
     onStopCaptureClick: () -> Unit,
+    onStartOverlayClick: () -> Unit,
+    onStopOverlayClick: () -> Unit,
     onRescanClick: () -> Unit,
     onSquareClick: (Int) -> Unit,
     onEditSquare: (SquareContent) -> Unit,
@@ -244,6 +246,44 @@ fun HomeScreen(
                         )
                         Spacer(modifier = Modifier.padding(horizontal = 3.dp))
                         Text("Rescan", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+
+                // Floating Overlay Assistant Controls
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = {
+                            if (uiState.isOverlayActive) onStopOverlayClick() else onStartOverlayClick()
+                        },
+                        enabled = uiState.modelError == null,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (uiState.isOverlayActive) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.secondary
+                            },
+                            contentColor = MaterialTheme.colorScheme.onSecondary
+                        )
+                    ) {
+                        Text(
+                            text = if (uiState.isOverlayActive) {
+                                "Stop Floating Overlay"
+                            } else if (uiState.hasOverlayPermission) {
+                                "Start Floating Overlay"
+                            } else {
+                                "Grant & Start Overlay"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
 

@@ -17,6 +17,7 @@ import com.chessvision.app.core.SquareContent
 import com.chessvision.app.engine.ChessEngine
 import com.chessvision.app.engine.EngineAnalysis
 import com.chessvision.app.engine.EngineStatus
+import com.chessvision.app.overlay.OverlayService
 import com.chessvision.app.recognition.BoardRecognizer
 import com.chessvision.app.recognition.ChessBoardRecognizer
 import com.chessvision.app.recognition.FrameStabilizer
@@ -60,7 +61,9 @@ data class ChessVisionUiState(
     val pendingReviewConfirmation: Boolean = false,
     val settings: AppSettings = AppSettings(),
     val modelError: String? = null,
-    val isInBackground: Boolean = false
+    val isInBackground: Boolean = false,
+    val hasOverlayPermission: Boolean = false,
+    val isOverlayActive: Boolean = false
 )
 
 /**
@@ -179,6 +182,12 @@ class ChessVisionController(
                 _uiState.update { it.copy(engineError = err) }
             }
         }
+
+        scope.launch {
+            OverlayService.isRunning.collect { running ->
+                _uiState.update { it.copy(isOverlayActive = running) }
+            }
+        }
     }
 
     private fun initializeEngineAndModel() {
@@ -231,6 +240,10 @@ class ChessVisionController(
 
     fun onBackground() {
         _uiState.update { it.copy(isInBackground = true) }
+    }
+
+    fun updateOverlayPermission(granted: Boolean) {
+        _uiState.update { it.copy(hasOverlayPermission = granted) }
     }
 
     private fun startCaptureLoop() {
@@ -630,7 +643,7 @@ class ChessVisionController(
     fun releaseForDestroy(isChangingConfigurations: Boolean) {
         analysisJob?.cancel()
         stopCaptureLoop()
-        if (!isChangingConfigurations) {
+        if (!isChangingConfigurations && !OverlayService.isRunning.value) {
             captureController.stopCapture()
         }
         val engineToClose = chessEngine
