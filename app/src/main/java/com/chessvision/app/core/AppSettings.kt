@@ -72,12 +72,12 @@ data class AppSettings(
         const val DEFAULT_CONFIDENCE_THRESHOLD = 0.70f
 
         const val MIN_ENGINE_DEPTH = 4
-        const val MAX_ENGINE_DEPTH = 18
-        const val DEFAULT_ENGINE_DEPTH = 10
+        const val MAX_ENGINE_DEPTH = 20
+        const val DEFAULT_ENGINE_DEPTH = 14
 
         const val MIN_ENGINE_THREADS = 1
         const val MAX_ENGINE_THREADS = 4
-        const val DEFAULT_ENGINE_THREADS = 1
+        const val DEFAULT_ENGINE_THREADS = 2
     }
 }
 

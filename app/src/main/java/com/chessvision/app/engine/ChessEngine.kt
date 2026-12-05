@@ -65,7 +65,7 @@ class ChessEngine(
     private var reader: BufferedReader? = null
 
     @Volatile
-    private var configuredThreads: Int = 1
+    private var configuredThreads: Int = DEFAULT_THREADS
 
     @Volatile
     private var configuredMultiPv: Int = DEFAULT_MULTI_PV
@@ -583,8 +583,9 @@ class ChessEngine(
 
     companion object {
         const val STOCKFISH_LIB_NAME = "libstockfish.so"
-        const val DEFAULT_ANALYSIS_DEPTH = 10
+        const val DEFAULT_ANALYSIS_DEPTH = 14
         const val MAX_ANALYSIS_DEPTH = 30
+        const val DEFAULT_THREADS = 2
         const val MAX_THREADS = 4
         const val DEFAULT_MULTI_PV = 1
         const val OVERLAY_MULTI_PV = 3

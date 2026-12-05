@@ -1,5 +1,6 @@
 package com.chessvision.app
 
+import com.chessvision.app.core.AppSettings
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.core.FenPosition
 import com.chessvision.app.core.SquareContent
@@ -328,6 +329,47 @@ class ChessEngineTest {
 
         assertTrue(engine.analyze(FenPosition.SAMPLE_ANALYSIS_POSITION.value, depth = 8, multiPv = 0).isFailure)
         assertTrue(engine.analyze(FenPosition.SAMPLE_ANALYSIS_POSITION.value, depth = 8, multiPv = 99).isFailure)
+
+        engine.close()
+    }
+
+    @Test
+    fun `engine and settings expose updated depth and thread defaults and timeout stalls`() = runTest {
+        assertEquals(14, AppSettings.DEFAULT_ENGINE_DEPTH)
+        assertEquals(20, AppSettings.MAX_ENGINE_DEPTH)
+        assertEquals(2, AppSettings.DEFAULT_ENGINE_THREADS)
+        assertEquals(14, ChessEngine.DEFAULT_ANALYSIS_DEPTH)
+
+        val defaults = AppSettings()
+        assertEquals(14, defaults.engineDepth)
+        assertEquals(2, defaults.engineThreads)
+
+        // Verify analysis timeout prevents hanging if an engine never emits bestmove
+        val stalledScript = tempFolder.newFile("stalled_stockfish.sh")
+        stalledScript.writeText(
+            """
+            #!/bin/sh
+            while IFS= read -r line; do
+              case "${'$'}line" in
+                uci) echo "uciok" ;;
+                isready) echo "readyok" ;;
+                go*) echo "info depth 1 score cp 5 pv e2e4" ;;
+                stop) ;;
+                quit) exit 0 ;;
+              esac
+            done
+            """.trimIndent() + "\n"
+        )
+        stalledScript.setExecutable(true)
+
+        val engine = ChessEngine(stalledScript)
+        assertTrue(engine.initialize().isSuccess)
+        val result = engine.analyze(
+            fen = FenPosition.SAMPLE_ANALYSIS_POSITION.value,
+            depth = 14,
+            timeoutMs = 300L
+        )
+        assertTrue(result.isFailure)
 
         engine.close()
     }
