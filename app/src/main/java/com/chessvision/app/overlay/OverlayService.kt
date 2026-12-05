@@ -25,6 +25,7 @@ import com.chessvision.app.MainActivity
 import com.chessvision.app.R
 import com.chessvision.app.capture.CapturePermissionState
 import com.chessvision.app.capture.CaptureState
+import com.chessvision.app.core.AppSettings
 import com.chessvision.app.core.AppSettingsRepository
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.core.FenPosition
@@ -323,59 +324,12 @@ class OverlayService : Service() {
 
         try {
             OverlayCaptureVisibilityHelper.withOverlaysHiddenForCapture(visibilityTarget) {
-                val capture = runtime.captureController
-                capture.prepareFreshFrame(discardCached = true)
-
-                // Wait 2 display frames so bubble, menu, backdrop, and arrows are hidden in SurfaceFlinger.
-                awaitDisplayFrames(FRAMES_BEFORE_CAPTURE)
-                delay(CAPTURE_SETTLE_MS)
-
-                var frame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
-                if (frame == null) {
-                    withTimeoutOrNull(FRESH_FRAME_WAIT_MS) {
-                        capture.frameNotifications.first()
-                    }
-                    frame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
-                }
-
-                if (capture.state() != CaptureState.ACTIVE) {
-                    frame?.bitmap?.let { if (!it.isRecycled) it.recycle() }
-                    requestCaptureReconsent(capture.permissionState.value, capture.state())
-                    return@withOverlaysHiddenForCapture
-                }
-
-                if (frame == null) {
-                    showShortToast("Frame layar belum tersedia. Coba tap ulang.")
-                    return@withOverlaysHiddenForCapture
-                }
-
-                val modelErr = runtime.modelError.value
-                if (modelErr != null) {
-                    frame.bitmap.let { if (!it.isRecycled) it.recycle() }
-                    showShortToast("Model pengenalan papan error: $modelErr")
-                    return@withOverlaysHiddenForCapture
-                }
-
                 val settings = settingsRepository.settings.value
-                val initialSide = settings.turnMode.resolveSide(lastDetectedOrientation)
-                val rawRecognition = runtime.recognitionMutex.withLock {
-                    if (!runtime.recognizer.isReady()) {
-                        runtime.recognizer.warmUp(settings.cpuUsageMode.onnxThreads)
-                    }
-                    frame.consume { bitmap ->
-                        runtime.recognizer.recognize(
-                            bitmap = bitmap,
-                            sideToMove = initialSide,
-                            confidenceThreshold = settings.confidenceThreshold,
-                            orientationMode = settings.orientationMode
-                        )
-                    }
-                }
-                val recognition = rawRecognition?.let {
-                    OverlayTurnResolver.applyTurn(it, settings.turnMode)
-                }
+                val outcome = OverlayAnalysisValidator.executeWithSingleRetry { attemptIndex ->
+                    captureAndRecognizeOnce(settings, discardCached = attemptIndex == 0)
+                } ?: return@withOverlaysHiddenForCapture
 
-                val validRec = when (val outcome = OverlayAnalysisValidator.validate(recognition)) {
+                val validRec = when (outcome) {
                     is OverlayValidationOutcome.Rejected -> {
                         showShortToast(outcome.message)
                         return@withOverlaysHiddenForCapture
@@ -431,6 +385,63 @@ class OverlayService : Service() {
             isAnalyzing = false
             syncUiState()
         }
+    }
+
+    private suspend fun captureAndRecognizeOnce(
+        settings: AppSettings,
+        discardCached: Boolean
+    ): OverlayValidationOutcome? {
+        val capture = runtime.captureController
+        capture.prepareFreshFrame(discardCached = discardCached)
+
+        // Wait 2 display frames so bubble, menu, backdrop, and arrows are hidden in SurfaceFlinger.
+        awaitDisplayFrames(FRAMES_BEFORE_CAPTURE)
+        delay(CAPTURE_SETTLE_MS)
+
+        var frame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
+        if (frame == null) {
+            withTimeoutOrNull(FRESH_FRAME_WAIT_MS) {
+                capture.frameNotifications.first()
+            }
+            frame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
+        }
+
+        if (capture.state() != CaptureState.ACTIVE) {
+            frame?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+            requestCaptureReconsent(capture.permissionState.value, capture.state())
+            return null
+        }
+
+        if (frame == null) {
+            showShortToast("Frame layar belum tersedia. Coba tap ulang.")
+            return null
+        }
+
+        val modelErr = runtime.modelError.value
+        if (modelErr != null) {
+            frame.bitmap.let { if (!it.isRecycled) it.recycle() }
+            showShortToast("Model pengenalan papan error: $modelErr")
+            return null
+        }
+
+        val initialSide = settings.turnMode.resolveSide(lastDetectedOrientation)
+        val rawRecognition = runtime.recognitionMutex.withLock {
+            if (!runtime.recognizer.isReady()) {
+                runtime.recognizer.warmUp(settings.cpuUsageMode.onnxThreads)
+            }
+            frame.consume { bitmap ->
+                runtime.recognizer.recognize(
+                    bitmap = bitmap,
+                    sideToMove = initialSide,
+                    confidenceThreshold = settings.confidenceThreshold,
+                    orientationMode = settings.orientationMode
+                )
+            }
+        }
+        val recognition = rawRecognition?.let {
+            OverlayTurnResolver.applyTurn(it, settings.turnMode)
+        }
+        return OverlayAnalysisValidator.validate(recognition)
     }
 
     private suspend fun ensureEngineReady(threads: Int): Boolean {

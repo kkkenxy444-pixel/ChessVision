@@ -9,7 +9,9 @@ import com.chessvision.app.overlay.OverlayValidationOutcome
 import com.chessvision.app.recognition.BoardCorners
 import com.chessvision.app.recognition.RecognitionIssue
 import com.chessvision.app.recognition.RecognitionResult
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -96,5 +98,82 @@ class OverlayAnalysisValidatorTest {
 
         val blackTurn = defaults.copy(turnMode = TurnMode.BLACK)
         assertEquals(TurnMode.BLACK, blackTurn.turnMode)
+    }
+
+    @Test
+    fun `marks LOW_CONFIDENCE and CONTESTED_ALIGNMENT as retryable`() {
+        val lowConf = sampleValidRecognition().copy(
+            reliable = false,
+            needsReview = true,
+            minConfidence = 0.55f,
+            validationIssues = listOf(RecognitionIssue.LOW_CONFIDENCE)
+        )
+        assertTrue((OverlayAnalysisValidator.validate(lowConf) as OverlayValidationOutcome.Rejected).retryable)
+
+        val contested = sampleValidRecognition().copy(
+            reliable = false,
+            needsReview = true,
+            validationIssues = listOf(RecognitionIssue.CONTESTED_ALIGNMENT)
+        )
+        assertTrue((OverlayAnalysisValidator.validate(contested) as OverlayValidationOutcome.Rejected).retryable)
+
+        val notDetected = OverlayAnalysisValidator.validate(null) as OverlayValidationOutcome.Rejected
+        assertFalse(notDetected.retryable)
+
+        val clippedOnly = sampleValidRecognition().copy(
+            reliable = false,
+            needsReview = true,
+            validationIssues = listOf(RecognitionIssue.CLIPPED_BOARD)
+        )
+        assertFalse((OverlayAnalysisValidator.validate(clippedOnly) as OverlayValidationOutcome.Rejected).retryable)
+    }
+
+    @Test
+    fun `retries exactly once after delay on LOW_CONFIDENCE or CONTESTED_ALIGNMENT`() = runTest {
+        val lowConfOutcome = OverlayAnalysisValidator.validate(
+            sampleValidRecognition().copy(
+                reliable = false,
+                needsReview = true,
+                minConfidence = 0.50f,
+                validationIssues = listOf(RecognitionIssue.LOW_CONFIDENCE)
+            )
+        )
+        val validOutcome = OverlayAnalysisValidator.validate(sampleValidRecognition())
+
+        var attempts = 0
+        var delayedMs = 0L
+        val recovered = OverlayAnalysisValidator.executeWithSingleRetry(
+            delayFn = { ms -> delayedMs += ms }
+        ) { idx ->
+            attempts++
+            if (idx == 0) lowConfOutcome else validOutcome
+        }
+        assertEquals(2, attempts)
+        assertEquals(300L, delayedMs)
+        assertTrue(recovered is OverlayValidationOutcome.Valid)
+
+        // Stops after 1 retry even if second attempt is also retryable
+        var failAttempts = 0
+        var failDelayMs = 0L
+        val stillRejected = OverlayAnalysisValidator.executeWithSingleRetry(
+            delayFn = { ms -> failDelayMs += ms }
+        ) {
+            failAttempts++
+            lowConfOutcome
+        }
+        assertEquals(2, failAttempts)
+        assertEquals(300L, failDelayMs)
+        assertTrue(stillRejected is OverlayValidationOutcome.Rejected)
+
+        // Does not retry non-retryable rejections
+        var nonRetryAttempts = 0
+        val noRetry = OverlayAnalysisValidator.executeWithSingleRetry(
+            delayFn = { failDelayMs += it }
+        ) {
+            nonRetryAttempts++
+            OverlayAnalysisValidator.validate(null)
+        }
+        assertEquals(1, nonRetryAttempts)
+        assertTrue(noRetry is OverlayValidationOutcome.Rejected)
     }
 }
