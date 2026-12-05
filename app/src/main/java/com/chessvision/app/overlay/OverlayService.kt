@@ -39,6 +39,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -81,6 +82,32 @@ class OverlayService : Service() {
     private var lastResolvedSide: FenPosition.Side = FenPosition.Side.WHITE
     private var currentOverlayData: MoveOverlayData? = null
     private var displayListener: DisplayManager.DisplayListener? = null
+
+    private val visibilityTarget = object : OverlayVisibilityTarget {
+        override var isBubbleVisible: Boolean
+            get() = bubbleView?.visibility == View.VISIBLE
+            set(value) {
+                bubbleView?.visibility = if (value) View.VISIBLE else View.INVISIBLE
+            }
+        override var isQuickMenuVisible: Boolean
+            get() = quickMenuView?.visibility == View.VISIBLE
+            set(value) {
+                quickMenuView?.visibility = if (value) View.VISIBLE else View.INVISIBLE
+            }
+        override var isMenuBackdropVisible: Boolean
+            get() = menuBackdropView?.visibility == View.VISIBLE
+            set(value) {
+                menuBackdropView?.visibility = if (value) View.VISIBLE else View.INVISIBLE
+            }
+        override var isArrowsVisible: Boolean
+            get() = arrowsView?.visibility == View.VISIBLE
+            set(value) {
+                if (!value) {
+                    arrowsView?.clear()
+                }
+                arrowsView?.visibility = if (value) View.VISIBLE else View.INVISIBLE
+            }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -162,7 +189,7 @@ class OverlayService : Service() {
         val density = resources.displayMetrics.density
 
         val arrowView = MoveArrowsOverlayView(this).apply {
-            visibility = View.GONE
+            visibility = View.INVISIBLE
         }
         val arrowLp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -290,118 +317,111 @@ class OverlayService : Service() {
     }
 
     private suspend fun performTapAnalysis() {
-        val wasArrowsVisible = arrowsView?.visibility == View.VISIBLE
         currentOverlayData = null
-        arrowsView?.clear()
-        arrowsView?.visibility = View.GONE
-
         isAnalyzing = true
         syncUiState()
 
         try {
-            // Give SurfaceFlinger 2 display frames so old arrows disappear before screen capture.
-            awaitDisplayFrames(FRAMES_BEFORE_CAPTURE)
+            OverlayCaptureVisibilityHelper.withOverlaysHiddenForCapture(visibilityTarget) {
+                val capture = runtime.captureController
+                capture.prepareFreshFrame(discardCached = true)
 
-            val capture = runtime.captureController
-            capture.prepareFreshFrame(discardCached = wasArrowsVisible)
-            bubbleView?.invalidate()
+                // Wait 2 display frames so bubble, menu, backdrop, and arrows are hidden in SurfaceFlinger.
+                awaitDisplayFrames(FRAMES_BEFORE_CAPTURE)
+                delay(CAPTURE_SETTLE_MS)
 
-            var frame = if (!wasArrowsVisible) {
-                capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
-            } else {
-                null
-            }
-
-            if (frame == null) {
-                withTimeoutOrNull(FRESH_FRAME_WAIT_MS) {
-                    capture.frameNotifications.first()
+                var frame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
+                if (frame == null) {
+                    withTimeoutOrNull(FRESH_FRAME_WAIT_MS) {
+                        capture.frameNotifications.first()
+                    }
+                    frame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
                 }
-                frame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
-            }
 
-            if (capture.state() != CaptureState.ACTIVE) {
-                frame?.bitmap?.let { if (!it.isRecycled) it.recycle() }
-                requestCaptureReconsent(capture.permissionState.value, capture.state())
-                return
-            }
-
-            if (frame == null) {
-                showShortToast("Frame layar belum tersedia. Coba tap ulang.")
-                return
-            }
-
-            val modelErr = runtime.modelError.value
-            if (modelErr != null) {
-                frame.bitmap.let { if (!it.isRecycled) it.recycle() }
-                showShortToast("Model pengenalan papan error: $modelErr")
-                return
-            }
-
-            val settings = settingsRepository.settings.value
-            val initialSide = settings.turnMode.resolveSide(lastDetectedOrientation)
-            val rawRecognition = runtime.recognitionMutex.withLock {
-                if (!runtime.recognizer.isReady()) {
-                    runtime.recognizer.warmUp(settings.cpuUsageMode.onnxThreads)
+                if (capture.state() != CaptureState.ACTIVE) {
+                    frame?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+                    requestCaptureReconsent(capture.permissionState.value, capture.state())
+                    return@withOverlaysHiddenForCapture
                 }
-                frame.consume { bitmap ->
-                    runtime.recognizer.recognize(
-                        bitmap = bitmap,
-                        sideToMove = initialSide,
-                        confidenceThreshold = settings.confidenceThreshold,
-                        orientationMode = settings.orientationMode
+
+                if (frame == null) {
+                    showShortToast("Frame layar belum tersedia. Coba tap ulang.")
+                    return@withOverlaysHiddenForCapture
+                }
+
+                val modelErr = runtime.modelError.value
+                if (modelErr != null) {
+                    frame.bitmap.let { if (!it.isRecycled) it.recycle() }
+                    showShortToast("Model pengenalan papan error: $modelErr")
+                    return@withOverlaysHiddenForCapture
+                }
+
+                val settings = settingsRepository.settings.value
+                val initialSide = settings.turnMode.resolveSide(lastDetectedOrientation)
+                val rawRecognition = runtime.recognitionMutex.withLock {
+                    if (!runtime.recognizer.isReady()) {
+                        runtime.recognizer.warmUp(settings.cpuUsageMode.onnxThreads)
+                    }
+                    frame.consume { bitmap ->
+                        runtime.recognizer.recognize(
+                            bitmap = bitmap,
+                            sideToMove = initialSide,
+                            confidenceThreshold = settings.confidenceThreshold,
+                            orientationMode = settings.orientationMode
+                        )
+                    }
+                }
+                val recognition = rawRecognition?.let {
+                    OverlayTurnResolver.applyTurn(it, settings.turnMode)
+                }
+
+                val validRec = when (val outcome = OverlayAnalysisValidator.validate(recognition)) {
+                    is OverlayValidationOutcome.Rejected -> {
+                        showShortToast(outcome.message)
+                        return@withOverlaysHiddenForCapture
+                    }
+                    is OverlayValidationOutcome.Valid -> outcome.recognition
+                }
+
+                lastDetectedOrientation = validRec.orientation
+                lastResolvedSide = validRec.fen.sideToMove
+
+                if (!ensureEngineReady(settings.engineThreads)) {
+                    return@withOverlaysHiddenForCapture
+                }
+
+                val analysisResult = runtime.chessEngine.analyze(
+                    recognition = validRec,
+                    depth = settings.engineDepth,
+                    multiPv = ChessEngine.OVERLAY_MULTI_PV
+                )
+
+                analysisResult.onSuccess { analysis ->
+                    val candidates = analysis.candidates.take(MoveArrowsOverlayView.MAX_VISIBLE_CANDIDATES)
+                    if (candidates.isEmpty()) {
+                        showShortToast("Tidak ada langkah legal pada posisi ini.")
+                        return@onSuccess
+                    }
+
+                    val (screenW, screenH) = currentScreenSize()
+                    val data = MoveOverlayData(
+                        candidates = candidates,
+                        corners = validRec.corners,
+                        frameWidth = validRec.frameWidth,
+                        frameHeight = validRec.frameHeight,
+                        orientation = validRec.orientation,
+                        screenWidth = screenW,
+                        screenHeight = screenH
                     )
+                    currentOverlayData = data
+                    arrowsView?.setOverlayData(data)
+                    arrowsView?.visibility = View.VISIBLE
+                    showShortToast(
+                        OverlayTurnResolver.formatTurnLabel(validRec.fen.sideToMove, settings.turnMode)
+                    )
+                }.onFailure { err ->
+                    showShortToast(err.message ?: "Analisis Stockfish gagal.")
                 }
-            }
-            val recognition = rawRecognition?.let {
-                OverlayTurnResolver.applyTurn(it, settings.turnMode)
-            }
-
-            val validRec = when (val outcome = OverlayAnalysisValidator.validate(recognition)) {
-                is OverlayValidationOutcome.Rejected -> {
-                    showShortToast(outcome.message)
-                    return
-                }
-                is OverlayValidationOutcome.Valid -> outcome.recognition
-            }
-
-            lastDetectedOrientation = validRec.orientation
-            lastResolvedSide = validRec.fen.sideToMove
-
-            if (!ensureEngineReady(settings.engineThreads)) {
-                return
-            }
-
-            val analysisResult = runtime.chessEngine.analyze(
-                recognition = validRec,
-                depth = settings.engineDepth,
-                multiPv = ChessEngine.OVERLAY_MULTI_PV
-            )
-
-            analysisResult.onSuccess { analysis ->
-                val candidates = analysis.candidates.take(MoveArrowsOverlayView.MAX_VISIBLE_CANDIDATES)
-                if (candidates.isEmpty()) {
-                    showShortToast("Tidak ada langkah legal pada posisi ini.")
-                    return@onSuccess
-                }
-
-                val (screenW, screenH) = currentScreenSize()
-                val data = MoveOverlayData(
-                    candidates = candidates,
-                    corners = validRec.corners,
-                    frameWidth = validRec.frameWidth,
-                    frameHeight = validRec.frameHeight,
-                    orientation = validRec.orientation,
-                    screenWidth = screenW,
-                    screenHeight = screenH
-                )
-                currentOverlayData = data
-                arrowsView?.setOverlayData(data)
-                arrowsView?.visibility = View.VISIBLE
-                showShortToast(
-                    OverlayTurnResolver.formatTurnLabel(validRec.fen.sideToMove, settings.turnMode)
-                )
-            }.onFailure { err ->
-                showShortToast(err.message ?: "Analisis Stockfish gagal.")
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -630,7 +650,7 @@ class OverlayService : Service() {
     private fun clearArrows() {
         currentOverlayData = null
         arrowsView?.clear()
-        arrowsView?.visibility = View.GONE
+        arrowsView?.visibility = View.INVISIBLE
         syncUiState()
     }
 
@@ -794,6 +814,7 @@ class OverlayService : Service() {
         private const val CHANNEL_ID = "chessvision_overlay"
         private const val NOTIFICATION_ID = 1002
         private const val FRAMES_BEFORE_CAPTURE = 2
+        private const val CAPTURE_SETTLE_MS = 40L
         private const val FRESH_FRAME_WAIT_MS = 650L
         private const val OVERLAY_MAX_FRAME_AGE_MS = 10_000L
         private const val ENGINE_WAIT_TIMEOUT_MS = 3_000L
