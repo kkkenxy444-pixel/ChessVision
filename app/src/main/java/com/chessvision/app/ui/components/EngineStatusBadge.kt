@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import com.chessvision.app.engine.EngineStatus
 import com.chessvision.app.ui.theme.BorderSubtle
 import com.chessvision.app.ui.theme.PrimaryAccent
+import com.chessvision.app.ui.theme.StatusInitializing
 import com.chessvision.app.ui.theme.StatusOffline
 import com.chessvision.app.ui.theme.SurfaceDark
 
@@ -34,11 +35,15 @@ fun EngineStatusBadge(
 ) {
     val dotColor = when (status) {
         EngineStatus.OFFLINE -> StatusOffline
+        EngineStatus.INITIALIZING -> StatusInitializing
         EngineStatus.READY -> PrimaryAccent
+        EngineStatus.ERROR -> StatusOffline
     }
     val label = when (status) {
         EngineStatus.OFFLINE -> "Engine Offline"
+        EngineStatus.INITIALIZING -> "Engine Initializing"
         EngineStatus.READY -> "Engine Ready"
+        EngineStatus.ERROR -> "Engine Error"
     }
 
     Surface(

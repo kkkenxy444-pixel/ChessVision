@@ -19,3 +19,4 @@ gen/
 out/
 .navigation/
 *.log
+/app/src/main/jniLibs/

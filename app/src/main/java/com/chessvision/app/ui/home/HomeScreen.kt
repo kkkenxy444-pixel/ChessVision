@@ -14,6 +14,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
@@ -32,19 +33,27 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.chessvision.app.core.FenPosition
+import com.chessvision.app.engine.EngineAnalysis
 import com.chessvision.app.engine.EngineStatus
+import com.chessvision.app.ui.components.AnalysisResultCard
 import com.chessvision.app.ui.components.ChessBoardPlaceholder
 import com.chessvision.app.ui.components.EngineStatusBadge
 import kotlinx.coroutines.launch
 
 /**
  * Primary home screen with app header, engine status indicator, 8x8 board placeholder,
- * and primary action controls.
+ * local Stockfish analysis readout, and primary action controls.
  */
 @Composable
 fun HomeScreen(
     engineStatus: EngineStatus = EngineStatus.OFFLINE,
+    sampleFen: FenPosition = FenPosition.SAMPLE_ANALYSIS_POSITION,
+    analysisResult: EngineAnalysis? = null,
+    isAnalyzing: Boolean = false,
+    errorMessage: String? = null,
     onStartAnalysisClick: () -> Unit = {},
+    onStopAnalysisClick: () -> Unit = {},
     onSettingsClick: () -> Unit = {}
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
@@ -84,12 +93,22 @@ fun HomeScreen(
                     EngineStatusBadge(status = engineStatus)
                 }
 
-                Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(16.dp))
 
                 // 8x8 Empty Chessboard Placeholder
                 ChessBoardPlaceholder()
 
-                Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(16.dp))
+
+                // Engine Analysis Output
+                AnalysisResultCard(
+                    sampleFen = sampleFen,
+                    analysis = analysisResult,
+                    isAnalyzing = isAnalyzing,
+                    errorMessage = errorMessage
+                )
+
+                Spacer(modifier = Modifier.height(16.dp))
 
                 // Action Controls
                 Column(
@@ -98,13 +117,13 @@ fun HomeScreen(
                 ) {
                     Button(
                         onClick = {
-                            onStartAnalysisClick()
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar(
-                                    "Screen capture and analysis will be available in the next milestone."
-                                )
+                            if (isAnalyzing) {
+                                onStopAnalysisClick()
+                            } else {
+                                onStartAnalysisClick()
                             }
                         },
+                        enabled = engineStatus != EngineStatus.INITIALIZING,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(52.dp),
@@ -115,12 +134,12 @@ fun HomeScreen(
                         )
                     ) {
                         Icon(
-                            imageVector = Icons.Default.PlayArrow,
+                            imageVector = if (isAnalyzing) Icons.Default.Close else Icons.Default.PlayArrow,
                             contentDescription = null
                         )
                         Spacer(modifier = Modifier.padding(horizontal = 4.dp))
                         Text(
-                            text = "Start Analysis",
+                            text = if (isAnalyzing) "Stop Analysis" else "Start Analysis",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )

@@ -14,6 +14,7 @@ val TextPrimary = Color(0xFFF0F6FC)
 val TextSecondary = Color(0xFF8B949E)
 val BorderSubtle = Color(0xFF2B323D)
 val StatusOffline = Color(0xFFEF4444)
+val StatusInitializing = Color(0xFFF59E0B)
 
 val BoardLightSquare = Color(0xFF333C4A)
 val BoardDarkSquare = Color(0xFF1C222B)
