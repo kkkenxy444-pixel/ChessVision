@@ -2,9 +2,9 @@ name: Android CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, 'feat/**' ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, 'feat/**' ]
 
 jobs:
   build:
@@ -39,6 +39,9 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
+      - name: Validate opening book asset
+        run: python3 tools/validate_opening_book.py app/src/main/assets/opening_book.tsv
+
       - name: Compile debug Kotlin
         run: ./gradlew compileDebugKotlin --stacktrace
 
@@ -56,6 +59,7 @@ jobs:
           unzip -l app/build/outputs/apk/debug/app-debug.apk | grep "assets/chess-tiles-v2.onnx"
           unzip -l app/build/outputs/apk/debug/app-debug.apk | grep "assets/STOCKFISH_COPYING.txt"
           unzip -l app/build/outputs/apk/debug/app-debug.apk | grep "assets/FENSHOT_LICENSE.txt"
+          unzip -l app/build/outputs/apk/debug/app-debug.apk | grep "assets/opening_book.tsv"
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4

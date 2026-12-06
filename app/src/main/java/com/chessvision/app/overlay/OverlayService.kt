@@ -25,6 +25,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.chessvision.app.MainActivity
 import com.chessvision.app.R
+import com.chessvision.app.book.BookEntry
+import com.chessvision.app.book.OpeningBook
 import com.chessvision.app.capture.CapturePermissionState
 import com.chessvision.app.capture.CaptureState
 import com.chessvision.app.core.AppSettings
@@ -36,6 +38,8 @@ import com.chessvision.app.core.TurnMode
 import com.chessvision.app.engine.ChessEngine
 import com.chessvision.app.engine.EngineStatus
 import com.chessvision.app.engine.MoveCandidate
+import com.chessvision.app.engine.MoveOrigin
+import com.chessvision.app.engine.UciMove
 import com.chessvision.app.recognition.RecognitionResult
 import com.chessvision.app.runtime.ChessVisionRuntime
 import kotlinx.coroutines.CancellationException
@@ -50,6 +54,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.withLock
@@ -74,6 +79,11 @@ class OverlayService : Service() {
     private var analysisJob: Job? = null
     private var prewarmJob: Job? = null
     private var settingsObserverJob: Job? = null
+    private var autoReanalysisJob: Job? = null
+    private val autoReanalysisPolicy = AutoReanalysisPolicy()
+    private var openingBook: OpeningBook? = null
+    private var lastOpeningLabel: String? = null
+    private var isAutoAnalyzing: Boolean = false
 
     private var arrowsView: MoveArrowsOverlayView? = null
     private var bubbleView: FloatingBubbleView? = null
@@ -132,6 +142,10 @@ class OverlayService : Service() {
                 syncUiState()
             }
         }
+
+        serviceScope.launch(Dispatchers.IO) {
+            openingBook = runCatching { OpeningBook.load(applicationContext) }.getOrNull()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -165,6 +179,7 @@ class OverlayService : Service() {
                 }
                 _isRunning.value = true
                 startPrewarmInBackground()
+                startAutoReanalysisLoop()
                 return START_NOT_STICKY
             }
             else -> {
@@ -184,6 +199,7 @@ class OverlayService : Service() {
         activeAnalysisRunId++
         prewarmJob?.cancel()
         analysisJob?.cancel()
+        autoReanalysisJob?.cancel()
         settingsObserverJob?.cancel()
         serviceScope.cancel()
         unregisterDisplayListener()
@@ -370,6 +386,9 @@ class OverlayService : Service() {
             lastResolvedSide = validRec.fen.sideToMove
             syncUiState()
 
+            autoReanalysisPolicy.onAnalyzed(validRec.fen.value)
+            renderOpeningBookSuggestion(validRec, settings, showToast = true)
+
             val engineInitStartMs = SystemClock.elapsedRealtime()
             val engineReady = ensureEngineReady(settings.engineThreads)
             timing.addEngineInitMs(SystemClock.elapsedRealtime() - engineInitStartMs)
@@ -454,6 +473,209 @@ class OverlayService : Service() {
                 syncUiState()
             }
         }
+    }
+
+    /**
+     * Shows the opening book suggestion for the recognized position while the engine is still
+     * searching. Book arrows use their own colour so they stay visually distinct from the
+     * Stockfish arrows that replace them once the search completes.
+     */
+    private fun renderOpeningBookSuggestion(
+        recognition: RecognitionResult,
+        settings: AppSettings,
+        showToast: Boolean
+    ) {
+        if (!settings.openingBookEnabled) return
+        val book = openingBook ?: return
+        val entry = book.lookup(recognition.fen.value, settings.openingBookBand) ?: return
+        val candidates = bookCandidates(entry)
+        if (candidates.isEmpty()) return
+        val (screenW, screenH) = currentScreenSize()
+        renderOverlayCandidates(
+            candidates = candidates,
+            recognition = recognition,
+            screenWidth = screenW,
+            screenHeight = screenH
+        )
+        val label = entry.displayName
+        if (label != null && label != lastOpeningLabel) {
+            lastOpeningLabel = label
+            if (showToast) {
+                showShortToast("Opening: " + label)
+            }
+        }
+    }
+
+    /**
+     * Converts the most played book continuations into overlay candidates. The percentage is
+     * the real game frequency from the opening database, not an engine evaluation.
+     */
+    private fun bookCandidates(entry: BookEntry): List<MoveCandidate> {
+        return entry.moves
+            .take(MoveArrowsOverlayView.MAX_VISIBLE_CANDIDATES)
+            .mapIndexedNotNull { index, move ->
+                val parsed = UciMove.parse(move.uci) ?: return@mapIndexedNotNull null
+                MoveCandidate(
+                    move = parsed,
+                    score = null,
+                    depth = 0,
+                    pv = listOf(move.uci),
+                    percentage = move.percentage.toInt().coerceIn(0, 100),
+                    multipv = index + 1,
+                    origin = MoveOrigin.OPENING_BOOK
+                )
+            }
+    }
+
+    /**
+     * Polls the board in the background and re-runs the analysis whenever the position
+     * changes. The overlay windows are hidden only for the capture window itself, so the
+     * arrows reappear as soon as a clean frame has been grabbed.
+     */
+    private fun startAutoReanalysisLoop() {
+        if (autoReanalysisJob?.isActive == true) return
+        autoReanalysisJob = serviceScope.launch {
+            while (isActive) {
+                val settings = settingsRepository.settings.value
+                delay(settings.autoReanalysisIntervalMs.coerceAtLeast(MIN_AUTO_POLL_DELAY_MS))
+                val current = settingsRepository.settings.value
+                if (!current.autoReanalysisEnabled) continue
+                if (isAnalyzing || isAutoAnalyzing) continue
+                if (runtime.captureController.state() != CaptureState.ACTIVE) continue
+
+                val outcome = captureAndRecognizeForAuto(current) ?: continue
+                val recognition = when (outcome) {
+                    is OverlayValidationOutcome.Rejected -> continue
+                    is OverlayValidationOutcome.Valid -> outcome.recognition
+                }
+                val decision = autoReanalysisPolicy.observe(recognition.fen.value)
+                if (decision is AutoReanalysisPolicy.Decision.Reanalyze) {
+                    runAutoAnalysis(recognition)
+                }
+            }
+        }
+    }
+
+    /**
+     * Runs the engine for a position detected by the auto re-analysis loop and refreshes the
+     * overlay arrows. Mirrors the tap flow, but without the user facing toast.
+     */
+    private suspend fun runAutoAnalysis(recognition: RecognitionResult) {
+        val settings = settingsRepository.settings.value
+        val runId = ++activeAnalysisRunId
+        isAutoAnalyzing = true
+        clearArrows()
+        syncUiState()
+        try {
+            if (!ensureEngineReady(settings.engineThreads)) return
+            autoReanalysisPolicy.onAnalyzed(recognition.fen.value)
+            renderOpeningBookSuggestion(recognition, settings, showToast = false)
+
+            val (screenW, screenH) = currentScreenSize()
+            val progressGate = ProgressiveArrowGate()
+            val analysisResult = runtime.chessEngine.analyze(
+                recognition = recognition,
+                depth = settings.engineDepth,
+                multiPv = ChessEngine.OVERLAY_MULTI_PV,
+                moveTimeMs = settings.engineMoveTimeMs,
+                onProgress = { progressCandidates, depth ->
+                    val topProgress = progressCandidates.take(MoveArrowsOverlayView.MAX_VISIBLE_CANDIDATES)
+                    if (progressGate.shouldRenderProgress(topProgress, depth)) {
+                        serviceScope.launch(Dispatchers.Main.immediate) {
+                            if (runId != activeAnalysisRunId) return@launch
+                            renderOverlayCandidates(
+                                candidates = topProgress,
+                                recognition = recognition,
+                                screenWidth = screenW,
+                                screenHeight = screenH
+                            )
+                        }
+                    }
+                }
+            )
+            if (runId != activeAnalysisRunId) return
+            analysisResult.onSuccess { analysis ->
+                val candidates = analysis.candidates.take(MoveArrowsOverlayView.MAX_VISIBLE_CANDIDATES)
+                if (candidates.isNotEmpty()) {
+                    renderOverlayCandidates(
+                        candidates = candidates,
+                        recognition = recognition,
+                        screenWidth = screenW,
+                        screenHeight = screenH
+                    )
+                }
+            }
+        } finally {
+            if (runId == activeAnalysisRunId) {
+                isAutoAnalyzing = false
+                syncUiState()
+            }
+        }
+    }
+
+    /**
+     * Captures one frame for the auto re-analysis loop. The overlay windows are hidden only
+     * while the frame is grabbed, then the arrows reappear immediately; recognition runs on
+     * the already captured clean bitmap.
+     */
+    private suspend fun captureAndRecognizeForAuto(settings: AppSettings): OverlayValidationOutcome? {
+        val capture = runtime.captureController
+        val captured = OverlayCaptureVisibilityHelper.withOverlaysHiddenForCapture(
+            target = visibilityTarget,
+            restoreArrows = true
+        ) {
+            capture.prepareFreshFrame(discardCached = true)
+            awaitDisplayFrames(FRAMES_BEFORE_CAPTURE)
+            delay(CAPTURE_SETTLE_MS)
+            capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
+        }
+        val frame = captured ?: return null
+
+        if (capture.state() != CaptureState.ACTIVE) {
+            frame.bitmap.let { if (!it.isRecycled) it.recycle() }
+            return null
+        }
+
+        val modelErr = runtime.modelError.value
+        if (modelErr != null) {
+            frame.bitmap.let { if (!it.isRecycled) it.recycle() }
+            return null
+        }
+
+        val initialSide = settings.turnMode.resolveSide(lastDetectedOrientation)
+        return runtime.recognitionMutex.withLock {
+            if (!runtime.recognizer.isReady()) {
+                runtime.recognizer.warmUp(settings.cpuUsageMode.onnxThreads)
+            }
+            frame.consume { bitmap ->
+                val rawRecognition = runtime.recognizer.recognize(
+                    bitmap = bitmap,
+                    sideToMove = initialSide,
+                    confidenceThreshold = settings.confidenceThreshold,
+                    orientationMode = settings.orientationMode
+                )
+                val recognition = rawRecognition?.let {
+                    OverlayTurnResolver.applyTurn(it, settings.turnMode)
+                }
+                OverlayAnalysisValidator.validate(recognition)
+            }
+        }
+    }
+
+    /**
+     * Toggles the background re-analysis loop from the quick menu.
+     */
+    private fun toggleAutoReanalysis() {
+        val next = !settingsRepository.settings.value.autoReanalysisEnabled
+        settingsRepository.update { it.copy(autoReanalysisEnabled = next) }
+        if (next) {
+            startAutoReanalysisLoop()
+        } else {
+            autoReanalysisJob?.cancel()
+            autoReanalysisJob = null
+        }
+        val label = if (next) "Aktif" else "Nonaktif"
+        showShortToast("Auto analisis: " + label)
     }
 
     private fun renderOverlayCandidates(
@@ -679,6 +901,10 @@ class OverlayService : Service() {
                 selectTurnMode(mode)
                 dismissQuickMenu()
             },
+            onToggleAutoReanalysis = {
+                toggleAutoReanalysis()
+                dismissQuickMenu()
+            },
             onClearArrows = {
                 clearArrows()
                 dismissQuickMenu()
@@ -693,7 +919,8 @@ class OverlayService : Service() {
             orientationMode = currentSettings.orientationMode,
             effectiveOrientation = resolveEffectiveOrientation(),
             turnMode = currentSettings.turnMode,
-            arrowsVisible = arrowsView?.visibility == View.VISIBLE
+            arrowsVisible = arrowsView?.visibility == View.VISIBLE,
+            autoReanalysisEnabled = currentSettings.autoReanalysisEnabled
         )
 
         val spec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
@@ -924,6 +1151,8 @@ class OverlayService : Service() {
         activeAnalysisRunId++
         prewarmJob?.cancel()
         analysisJob?.cancel()
+        autoReanalysisJob?.cancel()
+        autoReanalysisJob = null
         detachAllOverlayWindows()
         _isRunning.value = false
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -978,6 +1207,7 @@ class OverlayService : Service() {
     companion object {
         private const val CHANNEL_ID = "chessvision_overlay"
         private const val NOTIFICATION_ID = 1002
+        private const val MIN_AUTO_POLL_DELAY_MS = 400L
         private const val FRAMES_BEFORE_CAPTURE = 2
         private const val CAPTURE_SETTLE_MS = 40L
         private const val FRESH_FRAME_WAIT_MS = 650L

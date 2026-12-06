@@ -62,6 +62,14 @@ data class UciMove(
 }
 
 /**
+ * Origin of a rendered candidate: a Stockfish search result or an opening book suggestion.
+ */
+enum class MoveOrigin {
+    ENGINE,
+    OPENING_BOOK
+}
+
+/**
  * Candidate move from a MultiPV search along with its softmax probability share.
  */
 data class MoveCandidate(
@@ -70,7 +78,8 @@ data class MoveCandidate(
     val depth: Int,
     val pv: List<String>,
     val percentage: Int,
-    val multipv: Int = 1
+    val multipv: Int = 1,
+    val origin: MoveOrigin = MoveOrigin.ENGINE
 )
 
 /**

@@ -19,6 +19,7 @@ object OverlayCaptureVisibilityHelper {
 
     inline fun <T> withOverlaysHiddenForCapture(
         target: OverlayVisibilityTarget,
+        restoreArrows: Boolean = false,
         block: () -> T
     ): T {
         target.isArrowsVisible = false
@@ -31,6 +32,9 @@ object OverlayCaptureVisibilityHelper {
             target.isBubbleVisible = true
             target.isQuickMenuVisible = true
             target.isMenuBackdropVisible = true
+            if (restoreArrows) {
+                target.isArrowsVisible = true
+            }
         }
     }
 }

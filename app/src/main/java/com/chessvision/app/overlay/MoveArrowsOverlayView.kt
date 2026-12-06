@@ -11,6 +11,7 @@ import android.util.AttributeSet
 import android.view.View
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.engine.MoveCandidate
+import com.chessvision.app.engine.MoveOrigin
 import com.chessvision.app.recognition.BoardCorners
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -192,7 +193,7 @@ class MoveArrowsOverlayView @JvmOverloads constructor(
                 elbow = elbowPt,
                 label = labelText,
                 labelPos = initialLabelPos,
-                style = styleForRank(rank)
+                style = styleForCandidate(rank, candidate)
             )
         }
         if (prepared.isEmpty()) return
@@ -355,10 +356,15 @@ class MoveArrowsOverlayView @JvmOverloads constructor(
         return placed
     }
 
-    private fun styleForRank(rank: Int): RankStyle = when (rank) {
-        0 -> RankStyle(color = COLOR_BEST_BLUE, widthFactor = 0.19f)
-        1 -> RankStyle(color = COLOR_SECOND_YELLOW, widthFactor = 0.135f)
-        else -> RankStyle(color = COLOR_THIRD_RED, widthFactor = 0.11f)
+    private fun styleForCandidate(rank: Int, candidate: MoveCandidate): RankStyle {
+        if (candidate.origin == MoveOrigin.OPENING_BOOK) {
+            return RankStyle(color = COLOR_BOOK_GREEN, widthFactor = 0.16f)
+        }
+        return when (rank) {
+            0 -> RankStyle(color = COLOR_BEST_BLUE, widthFactor = 0.19f)
+            1 -> RankStyle(color = COLOR_SECOND_YELLOW, widthFactor = 0.135f)
+            else -> RankStyle(color = COLOR_THIRD_RED, widthFactor = 0.11f)
+        }
     }
 
     companion object {
@@ -366,5 +372,6 @@ class MoveArrowsOverlayView @JvmOverloads constructor(
         private val COLOR_BEST_BLUE = Color.argb(230, 37, 99, 235)     // #2563EB
         private val COLOR_SECOND_YELLOW = Color.argb(225, 250, 204, 21) // #FACC15
         private val COLOR_THIRD_RED = Color.argb(220, 239, 68, 68)      // #EF4444
+        private val COLOR_BOOK_GREEN = Color.argb(225, 34, 197, 94)    // #22C55E
     }
 }

@@ -22,6 +22,7 @@ class OverlayQuickMenuView(
     context: Context,
     private val onFlipOrientation: () -> Unit,
     private val onSelectTurnMode: (TurnMode) -> Unit,
+    private val onToggleAutoReanalysis: () -> Unit,
     private val onClearArrows: () -> Unit,
     private val onCloseOverlay: () -> Unit
 ) : LinearLayout(context) {
@@ -29,6 +30,7 @@ class OverlayQuickMenuView(
     private val density = resources.displayMetrics.density
     private val orientationButton: TextView
     private val turnButtons: Map<TurnMode, TextView>
+    private val autoReanalysisButton: TextView
     private val clearArrowsButton: TextView
 
     init {
@@ -87,12 +89,16 @@ class OverlayQuickMenuView(
         }
         turnButtons = createdTurnButtons
 
+        autoReanalysisButton = createMenuItem("Auto Analisis") { onToggleAutoReanalysis() }
+
         clearArrowsButton = createMenuItem("Hapus Panah") { onClearArrows() }
         val closeButton = createMenuItem("Tutup Overlay", Color.rgb(248, 113, 113)) {
             onCloseOverlay()
         }
 
         addView(orientationButton)
+        addView(createDivider())
+        addView(autoReanalysisButton)
         addView(createDivider())
         addView(turnLabelView)
         addView(turnRow)
@@ -106,7 +112,8 @@ class OverlayQuickMenuView(
         orientationMode: OrientationMode,
         effectiveOrientation: BoardOrientation,
         turnMode: TurnMode,
-        arrowsVisible: Boolean
+        arrowsVisible: Boolean,
+        autoReanalysisEnabled: Boolean
     ) {
         val orientLabel = when (orientationMode) {
             OrientationMode.AUTO -> if (effectiveOrientation == BoardOrientation.WHITE_BOTTOM) {
@@ -136,6 +143,9 @@ class OverlayQuickMenuView(
             )
             chip.setTypeface(Typeface.DEFAULT, if (selected) Typeface.BOLD else Typeface.NORMAL)
         }
+
+        autoReanalysisButton.text =
+            "Auto Analisis: " + if (autoReanalysisEnabled) "Aktif" else "Nonaktif"
 
         clearArrowsButton.visibility = if (arrowsVisible) View.VISIBLE else View.GONE
     }

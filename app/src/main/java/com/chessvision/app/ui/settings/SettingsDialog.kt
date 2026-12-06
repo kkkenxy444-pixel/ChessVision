@@ -20,6 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.chessvision.app.book.OpeningBook
 import com.chessvision.app.core.AppSettings
 import com.chessvision.app.core.CpuUsageMode
 import com.chessvision.app.core.OrientationMode
@@ -182,6 +183,100 @@ fun SettingsDialog(
                         }
                     )
                 }
+
+                // Auto Re-analysis Toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Auto analisis ulang",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Text(
+                            text = "Analisa ulang otomatis saat posisi papan berubah",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.autoReanalysisEnabled,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings { it.copy(autoReanalysisEnabled = enabled) }
+                        }
+                    )
+                }
+
+                // Auto Re-analysis Interval
+                SettingSlider(
+                    title = "Interval auto analisis",
+                    valueLabel = "${settings.autoReanalysisIntervalMs} ms",
+                    value = settings.autoReanalysisIntervalMs.toFloat(),
+                    valueRange = AppSettings.MIN_AUTO_REANALYSIS_INTERVAL_MS.toFloat()..
+                        AppSettings.MAX_AUTO_REANALYSIS_INTERVAL_MS.toFloat(),
+                    steps = 41,
+                    onValueChange = { raw ->
+                        val snapped = ((raw / 100f).roundToInt() * 100L)
+                        onUpdateSettings { it.copy(autoReanalysisIntervalMs = snapped) }
+                    }
+                )
+
+                // Opening Book Toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Opening book",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Text(
+                            text = "Tampilkan langkah opening paling sering dimainkan",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.openingBookEnabled,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings { it.copy(openingBookEnabled = enabled) }
+                        }
+                    )
+                }
+
+                // Opening Book Rating Band
+                Text(
+                    text = "Level pemain (opening book)",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                Text(
+                    text = "Butuh book per-level: regenerate dengan LICHESS_TOKEN. " +
+                        "Kalau tidak ada, otomatis pakai data semua level.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    OpeningBook.RATING_BANDS.forEach { band ->
+                        FilterChip(
+                            selected = settings.openingBookBand == band,
+                            onClick = { onUpdateSettings { it.copy(openingBookBand = band) } },
+                            label = { Text(bandLabel(band)) }
+                        )
+                    }
+                }
             }
         },
         dismissButton = {
@@ -195,6 +290,13 @@ fun SettingsDialog(
             }
         }
     )
+}
+
+private fun bandLabel(band: String): String = when (band) {
+    OpeningBook.DEFAULT_BAND -> "Semua"
+    "0-1500" -> "<1500"
+    "2400-" -> "2400+"
+    else -> band
 }
 
 @Composable

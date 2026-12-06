@@ -59,7 +59,11 @@ data class AppSettings(
     val orientationMode: OrientationMode = OrientationMode.AUTO,
     val cpuUsageMode: CpuUsageMode = CpuUsageMode.BALANCED,
     val turnMode: TurnMode = TurnMode.AUTO,
-    val saveDebugFrames: Boolean = false
+    val saveDebugFrames: Boolean = false,
+    val autoReanalysisEnabled: Boolean = true,
+    val autoReanalysisIntervalMs: Long = DEFAULT_AUTO_REANALYSIS_INTERVAL_MS,
+    val openingBookEnabled: Boolean = true,
+    val openingBookBand: String = DEFAULT_OPENING_BOOK_BAND
 ) {
     val effectiveIntervalMs: Long
         get() = maxOf(recognitionIntervalMs, cpuUsageMode.minIntervalMs)
@@ -84,6 +88,12 @@ data class AppSettings(
         const val MIN_ENGINE_THREADS = 1
         const val MAX_ENGINE_THREADS = 4
         const val DEFAULT_ENGINE_THREADS = 2
+
+        const val DEFAULT_OPENING_BOOK_BAND = "all"
+
+        const val MIN_AUTO_REANALYSIS_INTERVAL_MS = 800L
+        const val MAX_AUTO_REANALYSIS_INTERVAL_MS = 5_000L
+        const val DEFAULT_AUTO_REANALYSIS_INTERVAL_MS = 1_200L
     }
 }
 
@@ -122,6 +132,14 @@ class AppSettingsRepository(context: Context) {
         val cpuName = prefs.getString(KEY_CPU_USAGE_MODE, CpuUsageMode.BALANCED.name)
         val turnName = prefs.getString(KEY_TURN_MODE, TurnMode.AUTO.name)
         val saveDebug = prefs.getBoolean(KEY_SAVE_DEBUG_FRAMES, false)
+        val autoReanalysis = prefs.getBoolean(KEY_AUTO_REANALYSIS_ENABLED, true)
+        val autoReanalysisInterval =
+            prefs.getLong(KEY_AUTO_REANALYSIS_INTERVAL_MS, AppSettings.DEFAULT_AUTO_REANALYSIS_INTERVAL_MS)
+        val openingBook = prefs.getBoolean(KEY_OPENING_BOOK_ENABLED, true)
+        val openingBookBand = prefs.getString(
+            KEY_OPENING_BOOK_BAND,
+            AppSettings.DEFAULT_OPENING_BOOK_BAND
+        ) ?: AppSettings.DEFAULT_OPENING_BOOK_BAND
 
         return sanitize(
             AppSettings(
@@ -136,7 +154,11 @@ class AppSettingsRepository(context: Context) {
                     ?: CpuUsageMode.BALANCED,
                 turnMode = TurnMode.entries.firstOrNull { it.name == turnName }
                     ?: TurnMode.AUTO,
-                saveDebugFrames = saveDebug
+                saveDebugFrames = saveDebug,
+                autoReanalysisEnabled = autoReanalysis,
+                autoReanalysisIntervalMs = autoReanalysisInterval,
+                openingBookEnabled = openingBook,
+                openingBookBand = openingBookBand
             )
         )
     }
@@ -152,6 +174,10 @@ class AppSettingsRepository(context: Context) {
             .putString(KEY_CPU_USAGE_MODE, value.cpuUsageMode.name)
             .putString(KEY_TURN_MODE, value.turnMode.name)
             .putBoolean(KEY_SAVE_DEBUG_FRAMES, value.saveDebugFrames)
+            .putBoolean(KEY_AUTO_REANALYSIS_ENABLED, value.autoReanalysisEnabled)
+            .putLong(KEY_AUTO_REANALYSIS_INTERVAL_MS, value.autoReanalysisIntervalMs)
+            .putBoolean(KEY_OPENING_BOOK_ENABLED, value.openingBookEnabled)
+            .putString(KEY_OPENING_BOOK_BAND, value.openingBookBand)
             .apply()
     }
 
@@ -176,6 +202,10 @@ class AppSettingsRepository(context: Context) {
             engineThreads = raw.engineThreads.coerceIn(
                 AppSettings.MIN_ENGINE_THREADS,
                 AppSettings.MAX_ENGINE_THREADS
+            ),
+            autoReanalysisIntervalMs = raw.autoReanalysisIntervalMs.coerceIn(
+                AppSettings.MIN_AUTO_REANALYSIS_INTERVAL_MS,
+                AppSettings.MAX_AUTO_REANALYSIS_INTERVAL_MS
             )
         )
     }
@@ -191,5 +221,9 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_CPU_USAGE_MODE = "cpu_usage_mode"
         private const val KEY_TURN_MODE = "turn_mode"
         private const val KEY_SAVE_DEBUG_FRAMES = "save_debug_frames"
+        private const val KEY_AUTO_REANALYSIS_ENABLED = "auto_reanalysis_enabled"
+        private const val KEY_AUTO_REANALYSIS_INTERVAL_MS = "auto_reanalysis_interval_ms"
+        private const val KEY_OPENING_BOOK_ENABLED = "opening_book_enabled"
+        private const val KEY_OPENING_BOOK_BAND = "opening_book_band"
     }
 }
