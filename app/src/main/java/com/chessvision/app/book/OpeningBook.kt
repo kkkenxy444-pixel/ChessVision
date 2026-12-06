@@ -33,7 +33,7 @@ data class BookEntry(
     val name: String?,
     val totalGames: Int,
     val moves: List<BookMove>,
-    val band: String = DEFAULT_BAND
+    val band: String = OpeningBook.DEFAULT_BAND
 ) {
     /** Most played continuation at this position, if the book knows one. */
     val topMove: BookMove?

@@ -1051,7 +1051,8 @@ class OverlayService : Service() {
             orientationMode = currentSettings.orientationMode,
             effectiveOrientation = resolveEffectiveOrientation(),
             turnMode = currentSettings.turnMode,
-            arrowsVisible = arrowsShown
+            arrowsVisible = arrowsShown,
+            autoReanalysisEnabled = currentSettings.autoReanalysisEnabled
         )
     }
 
