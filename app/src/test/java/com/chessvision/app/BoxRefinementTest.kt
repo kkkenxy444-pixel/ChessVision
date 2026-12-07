@@ -107,15 +107,20 @@ class BoxRefinementTest {
     @Test
     fun `stage 2 refines +-2 px around stage 1 winner to exact sub-step peak`() {
         val initialBox = BoardCorners(100, 100, 420, 420)
+        val stage1WinnerBox = BoardBoxRefiner.applyOffset(initialBox, dx = 4, dy = 0, sizeDelta = 0)
         val peakBox = BoardBoxRefiner.applyOffset(initialBox, dx = 2, dy = -2, sizeDelta = 0)
         val gray = buildTexturedBoard(boardCorners = peakBox)
-        val targetTiles = TileExtractor.extractTiles(gray, peakBox)
+        val stage1WinnerTiles = TileExtractor.extractTiles(gray, stage1WinnerBox)
+        val peakTiles = TileExtractor.extractTiles(gray, peakBox)
 
         val classifier = object : TileClassifier {
             override fun isReady(): Boolean = true
             override fun classifyTiles(tilesInput: FloatArray): FloatArray {
-                val diff = meanAbsDiff(tilesInput, targetTiles)
-                val conf = if (diff < 0.001f) 0.99f else (0.91f - diff * 2f).coerceIn(0.65f, 0.91f)
+                val conf = when {
+                    meanAbsDiff(tilesInput, peakTiles) < 0.001f -> 0.99f
+                    meanAbsDiff(tilesInput, stage1WinnerTiles) < 0.001f -> 0.94f
+                    else -> 0.86f
+                }
                 return probsWithUniformConf(conf, plausible = true)
             }
             override fun close() = Unit
