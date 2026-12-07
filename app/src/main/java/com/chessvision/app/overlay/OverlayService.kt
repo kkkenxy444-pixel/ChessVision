@@ -365,7 +365,9 @@ class OverlayService : Service() {
                 currentLock = settings.boardLock,
                 frameWidth = lastDiagnostics.frameWidth,
                 frameHeight = lastDiagnostics.frameHeight,
-                diagnostics = lastDiagnostics
+                diagnostics = lastDiagnostics,
+                outcome = outcome,
+                autoLockEnabled = settings.autoLockBoard
             )
             if (lockTransition.lockChanged) {
                 settingsRepository.update { it.copy(boardLock = lockTransition.nextLock) }

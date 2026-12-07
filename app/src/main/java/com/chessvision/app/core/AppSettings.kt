@@ -60,6 +60,7 @@ data class AppSettings(
     val cpuUsageMode: CpuUsageMode = CpuUsageMode.BALANCED,
     val turnMode: TurnMode = TurnMode.AUTO,
     val saveDebugFrames: Boolean = false,
+    val autoLockBoard: Boolean = true,
     val boardLock: BoardLock? = null
 ) {
     val effectiveIntervalMs: Long
@@ -123,6 +124,7 @@ class AppSettingsRepository(context: Context) {
         val cpuName = prefs.getString(KEY_CPU_USAGE_MODE, CpuUsageMode.BALANCED.name)
         val turnName = prefs.getString(KEY_TURN_MODE, TurnMode.AUTO.name)
         val saveDebug = prefs.getBoolean(KEY_SAVE_DEBUG_FRAMES, false)
+        val autoLockBoard = prefs.getBoolean(KEY_AUTO_LOCK_BOARD, true)
         val boardLock = BoardLock.deserialize(prefs.getString(KEY_BOARD_LOCK, null))
 
         return sanitize(
@@ -139,6 +141,7 @@ class AppSettingsRepository(context: Context) {
                 turnMode = TurnMode.entries.firstOrNull { it.name == turnName }
                     ?: TurnMode.AUTO,
                 saveDebugFrames = saveDebug,
+                autoLockBoard = autoLockBoard,
                 boardLock = boardLock
             )
         )
@@ -155,6 +158,7 @@ class AppSettingsRepository(context: Context) {
             .putString(KEY_CPU_USAGE_MODE, value.cpuUsageMode.name)
             .putString(KEY_TURN_MODE, value.turnMode.name)
             .putBoolean(KEY_SAVE_DEBUG_FRAMES, value.saveDebugFrames)
+            .putBoolean(KEY_AUTO_LOCK_BOARD, value.autoLockBoard)
         val serializedLock = value.boardLock?.takeIf { it.isValid() }?.serialize()
         if (serializedLock != null) {
             editor.putString(KEY_BOARD_LOCK, serializedLock)
@@ -201,6 +205,7 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_CPU_USAGE_MODE = "cpu_usage_mode"
         private const val KEY_TURN_MODE = "turn_mode"
         private const val KEY_SAVE_DEBUG_FRAMES = "save_debug_frames"
+        private const val KEY_AUTO_LOCK_BOARD = "auto_lock_board"
         private const val KEY_BOARD_LOCK = "board_lock"
     }
 }

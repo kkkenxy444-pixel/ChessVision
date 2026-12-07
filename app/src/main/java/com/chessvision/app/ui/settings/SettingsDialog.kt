@@ -155,6 +155,41 @@ fun SettingsDialog(
                     }
                 }
 
+                // Auto-Lock Board Toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Kunci papan otomatis",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Text(
+                            text = "Kunci area papan setelah 2 deteksi sukses beruntun",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.autoLockBoard,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings { current ->
+                                val nextLock = if (!enabled && current.boardLock?.isManual == false) {
+                                    null
+                                } else {
+                                    current.boardLock
+                                }
+                                current.copy(autoLockBoard = enabled, boardLock = nextLock)
+                            }
+                        }
+                    )
+                }
+
                 // Debug Capture Toggle
                 Row(
                     modifier = Modifier.fillMaxWidth(),
