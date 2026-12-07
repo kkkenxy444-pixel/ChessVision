@@ -683,19 +683,37 @@ class OverlayService : Service() {
                         mutexWaitDurationMs = mutexWaitMs
                     )
                     onnxRecorded = true
-                    if (settings.saveDebugFrames &&
-                        outcome is OverlayValidationOutcome.Rejected &&
-                        (!outcome.retryable || isFinalAttempt)
-                    ) {
-                        withContext(Dispatchers.IO) {
-                            DebugFrameSaver.saveRejectedCapture(
-                                context = applicationContext,
-                                bitmap = bitmap,
-                                recognition = recognition,
-                                rejectionMessage = outcome.message,
-                                settings = settings,
-                                diagnostics = diagnostics
-                            )
+                    if (settings.saveDebugFrames) {
+                        when (val currentOutcome = outcome) {
+                            is OverlayValidationOutcome.Rejected -> {
+                                if (!currentOutcome.retryable || isFinalAttempt) {
+                                    withContext(Dispatchers.IO) {
+                                        DebugFrameSaver.saveRejectedCapture(
+                                            context = applicationContext,
+                                            bitmap = bitmap,
+                                            recognition = recognition,
+                                            rejectionMessage = currentOutcome.message,
+                                            settings = settings,
+                                            diagnostics = diagnostics,
+                                            ignoreRegions = ignoreRegions
+                                        )
+                                    }
+                                }
+                            }
+                            is OverlayValidationOutcome.Valid -> {
+                                withContext(Dispatchers.IO) {
+                                    DebugFrameSaver.saveDebugCapture(
+                                        context = applicationContext,
+                                        bitmap = bitmap,
+                                        recognition = currentOutcome.recognition,
+                                        rejectionMessage = "",
+                                        decisionReason = "ACCEPTED: ${currentOutcome.decisionReason}",
+                                        settings = settings,
+                                        diagnostics = diagnostics,
+                                        ignoreRegions = ignoreRegions
+                                    )
+                                }
+                            }
                         }
                     }
                     outcome

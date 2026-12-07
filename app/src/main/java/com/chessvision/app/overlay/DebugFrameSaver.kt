@@ -7,10 +7,12 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
 import com.chessvision.app.core.AppSettings
+import com.chessvision.app.core.BoardIgnoreRegion
 import com.chessvision.app.core.BoardLockMode
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.core.SquareContent
 import com.chessvision.app.core.lockMode
+import com.chessvision.app.recognition.BoxRefinementReport
 import com.chessvision.app.recognition.RecognitionDiagnostics
 import com.chessvision.app.recognition.RecognitionPath
 import com.chessvision.app.recognition.RecognitionResult
@@ -35,7 +37,28 @@ object DebugFrameSaver {
         recognition: RecognitionResult?,
         rejectionMessage: String,
         settings: AppSettings,
-        diagnostics: RecognitionDiagnostics? = null
+        diagnostics: RecognitionDiagnostics? = null,
+        ignoreRegions: List<BoardIgnoreRegion> = settings.boardLock?.ignoreRegions.orEmpty()
+    ): File? = saveDebugCapture(
+        context = context,
+        bitmap = bitmap,
+        recognition = recognition,
+        rejectionMessage = rejectionMessage,
+        decisionReason = "REJECTED: $rejectionMessage",
+        settings = settings,
+        diagnostics = diagnostics,
+        ignoreRegions = ignoreRegions
+    )
+
+    fun saveDebugCapture(
+        context: Context,
+        bitmap: Bitmap,
+        recognition: RecognitionResult?,
+        rejectionMessage: String = "",
+        decisionReason: String = "",
+        settings: AppSettings,
+        diagnostics: RecognitionDiagnostics? = null,
+        ignoreRegions: List<BoardIgnoreRegion> = settings.boardLock?.ignoreRegions.orEmpty()
     ): File? {
         if (bitmap.isRecycled) return null
         val debugDir = context.getExternalFilesDir(DEBUG_DIR_NAME) ?: return null
@@ -52,7 +75,12 @@ object DebugFrameSaver {
                 bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
             }
 
-            val annotated = renderDetectionOverlay(bitmap, recognition, settings.confidenceThreshold)
+            val annotated = renderDetectionOverlay(
+                source = bitmap,
+                recognition = recognition,
+                confidenceThreshold = settings.confidenceThreshold,
+                ignoreRegions = ignoreRegions
+            )
             try {
                 FileOutputStream(overlayFile).use { out ->
                     annotated.compress(Bitmap.CompressFormat.PNG, 100, out)
@@ -71,7 +99,9 @@ object DebugFrameSaver {
                     bitmapWidth = bitmap.width,
                     bitmapHeight = bitmap.height,
                     timestamp = stamp,
-                    diagnostics = diagnostics
+                    diagnostics = diagnostics,
+                    decisionReason = decisionReason,
+                    ignoreRegions = ignoreRegions
                 )
             )
 
@@ -83,7 +113,8 @@ object DebugFrameSaver {
     internal fun renderDetectionOverlay(
         source: Bitmap,
         recognition: RecognitionResult?,
-        confidenceThreshold: Float
+        confidenceThreshold: Float,
+        ignoreRegions: List<BoardIgnoreRegion> = emptyList()
     ): Bitmap {
         val out = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
@@ -133,6 +164,24 @@ object DebugFrameSaver {
             val gy = y0 + i * sqH
             canvas.drawLine(gx, y0, gx, y1, gridPaint)
             canvas.drawLine(x0, gy, x1, gy, gridPaint)
+        }
+
+        if (ignoreRegions.isNotEmpty()) {
+            val ignorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 3f
+                color = Color.rgb(248, 113, 113)
+            }
+            for (region in ignoreRegions) {
+                if (!region.isValid()) continue
+                canvas.drawRect(
+                    x0 + region.leftFrac * boardW,
+                    y0 + region.topFrac * boardH,
+                    x0 + region.rightFrac * boardW,
+                    y0 + region.bottomFrac * boardH,
+                    ignorePaint
+                )
+            }
         }
 
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -189,12 +238,20 @@ object DebugFrameSaver {
         bitmapWidth: Int,
         bitmapHeight: Int,
         timestamp: String = "",
-        diagnostics: RecognitionDiagnostics? = null
+        diagnostics: RecognitionDiagnostics? = null,
+        decisionReason: String = "",
+        ignoreRegions: List<BoardIgnoreRegion> = settings.boardLock?.ignoreRegions.orEmpty()
     ): String {
         val sb = StringBuilder()
         if (timestamp.isNotBlank()) {
             sb.appendLine("Timestamp: $timestamp")
         }
+        val effectiveDecision = when {
+            decisionReason.isNotBlank() -> decisionReason
+            rejectionMessage.isNotBlank() -> "REJECTED: $rejectionMessage"
+            else -> "ACCEPTED"
+        }
+        sb.appendLine("DecisionReason: $effectiveDecision")
         sb.appendLine("RejectionReason: $rejectionMessage")
         sb.appendLine("BitmapSize: ${bitmapWidth}x$bitmapHeight")
         sb.appendLine("ConfidenceThreshold: ${String.format(Locale.US, "%.2f", settings.confidenceThreshold)}")
@@ -218,6 +275,54 @@ object DebugFrameSaver {
         )
         if (lockedAreaBoardness != null && recognitionPath == RecognitionPath.LOCKED_FALLBACK) {
             sb.appendLine("LockedAreaBoardness: ${String.format(Locale.US, "%.4f", lockedAreaBoardness)}")
+        }
+
+        val validIgnoreRegions = ignoreRegions.filter { it.isValid() }
+        val ignoreSummary = if (validIgnoreRegions.isEmpty()) {
+            "<none>"
+        } else {
+            val formatted = validIgnoreRegions.joinToString(", ") { r ->
+                String.format(
+                    Locale.US,
+                    "(%.3f, %.3f, %.3f, %.3f)",
+                    r.leftFrac,
+                    r.topFrac,
+                    r.rightFrac,
+                    r.bottomFrac
+                )
+            }
+            "${validIgnoreRegions.size} [$formatted]"
+        }
+        sb.appendLine("IgnoreRegions: $ignoreSummary")
+
+        val uncertainSquares = recognition?.uncertainSquares.orEmpty()
+        val uncertainSummary = if (uncertainSquares.isEmpty()) {
+            "<none>"
+        } else {
+            uncertainSquares.joinToString(", ") { sq ->
+                String.format(Locale.US, "%s(%.3f)", sq.square, sq.confidence)
+            }
+        }
+        sb.appendLine("UncertainSquares: $uncertainSummary")
+
+        val refinement: BoxRefinementReport = diagnostics?.refinement ?: BoxRefinementReport()
+        if (refinement.used) {
+            sb.appendLine(
+                String.format(
+                    Locale.US,
+                    "BoxRefinement: used=true, offset=(%+d, %+d), scale=%+d, meanBefore=%.4f, meanAfter=%.4f, candidates=%d, durationMs=%d, timedOut=%s",
+                    refinement.offsetX,
+                    refinement.offsetY,
+                    refinement.sizeDelta,
+                    refinement.meanBefore,
+                    refinement.meanAfter,
+                    refinement.candidatesEvaluated,
+                    refinement.durationMs,
+                    refinement.timedOut
+                )
+            )
+        } else {
+            sb.appendLine("BoxRefinement: used=false")
         }
 
         if (recognition == null) {

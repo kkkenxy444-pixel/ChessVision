@@ -1,6 +1,7 @@
 package com.chessvision.app
 
 import com.chessvision.app.core.AppSettings
+import com.chessvision.app.core.BoardIgnoreRegion
 import com.chessvision.app.core.BoardLock
 import com.chessvision.app.core.BoardLockMode
 import com.chessvision.app.core.BoardOrientation
@@ -8,10 +9,12 @@ import com.chessvision.app.core.FenPosition
 import com.chessvision.app.core.TurnMode
 import com.chessvision.app.overlay.DebugFrameSaver
 import com.chessvision.app.recognition.BoardCorners
+import com.chessvision.app.recognition.BoxRefinementReport
 import com.chessvision.app.recognition.RecognitionDiagnostics
 import com.chessvision.app.recognition.RecognitionIssue
 import com.chessvision.app.recognition.RecognitionPath
 import com.chessvision.app.recognition.RecognitionResult
+import com.chessvision.app.recognition.UncertainSquare
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -169,6 +172,79 @@ class DebugFrameSaverTest {
         assertTrue(report.contains("RecognitionPath: fallback (fastPath=false, fallback=true)"))
         assertTrue(report.contains("Boardness: 0.1850"))
         assertTrue(report.contains("LockedAreaBoardness: 0.1850"))
+        assertTrue(report.contains("IgnoreRegions: <none>"))
+        assertTrue(report.contains("UncertainSquares: <none>"))
+        assertTrue(report.contains("BoxRefinement: used=false"))
+        assertTrue(report.contains("DecisionReason: REJECTED: Papan catur tidak terdeteksi di layar."))
+    }
+
+    @Test
+    fun `formatDebugReport includes active ignore regions, uncertain squares, box refinement, and acceptance reason`() {
+        val fen = FenPosition.SAMPLE_ANALYSIS_POSITION
+        val badgeRegion = BoardIgnoreRegion(0.875f, 0f, 1f, 0.100f)
+        val manualLock = BoardLock.fromPixelCorners(
+            corners = BoardCorners(10, 200, 650, 840),
+            frameWidth = 720,
+            frameHeight = 1600,
+            isManual = true,
+            ignoreRegions = listOf(badgeRegion)
+        )!!
+        val rec = RecognitionResult(
+            fen = fen,
+            placement = fen.placement,
+            squares = fen.squares,
+            squareConfidences = FloatArray(64) { i -> if (i == 63) 0.540f else 0.960f },
+            meanConfidence = 0.9534f,
+            minConfidence = 0.540f,
+            reliable = false,
+            plausible = true,
+            orientation = BoardOrientation.WHITE_BOTTOM,
+            needsReview = true,
+            validationIssues = listOf(RecognitionIssue.LOW_CONFIDENCE),
+            corners = BoardCorners(14, 196, 654, 836),
+            frameWidth = 720,
+            frameHeight = 1600,
+            recognitionPath = RecognitionPath.LOCKED_FAST_PATH,
+            boardnessScore = 0.9510f,
+            uncertainSquares = listOf(UncertainSquare("h8", 0.540f))
+        )
+        val diag = RecognitionDiagnostics(
+            path = RecognitionPath.LOCKED_FAST_PATH,
+            boardness = 0.9510f,
+            lockMode = BoardLockMode.MANUAL,
+            frameWidth = 720,
+            frameHeight = 1600,
+            refinement = BoxRefinementReport(
+                used = true,
+                offsetX = 4,
+                offsetY = -4,
+                sizeDelta = 6,
+                meanBefore = 0.8710f,
+                meanAfter = 0.9534f,
+                candidatesEvaluated = 27,
+                durationMs = 210L,
+                timedOut = false
+            )
+        )
+
+        val report = DebugFrameSaver.formatDebugReport(
+            recognition = rec,
+            rejectionMessage = "",
+            decisionReason = "ACCEPTED: accepted_tolerant(uncertain=1[h8], mean=0.9534)",
+            settings = AppSettings(saveDebugFrames = true, boardLock = manualLock),
+            bitmapWidth = 720,
+            bitmapHeight = 1600,
+            diagnostics = diag
+        )
+
+        assertTrue(report.contains("DecisionReason: ACCEPTED: accepted_tolerant(uncertain=1[h8], mean=0.9534)"))
+        assertTrue(report.contains("IgnoreRegions: 1 [(0.875, 0.000, 1.000, 0.100)]"))
+        assertTrue(report.contains("UncertainSquares: h8(0.540)"))
+        assertTrue(
+            report.contains(
+                "BoxRefinement: used=true, offset=(+4, -4), scale=+6, meanBefore=0.8710, meanAfter=0.9534, candidates=27, durationMs=210, timedOut=false"
+            )
+        )
     }
 
     @Test
