@@ -28,7 +28,7 @@ class BoardCalibrationOverlayView(
     context: Context,
     initialBox: ScreenRect?,
     private val onSave: (rect: ScreenRect, windowOffsetX: Int, windowOffsetY: Int) -> Unit,
-    private val onCancel: () -> Unit
+    private val onCancel: (reason: String) -> Unit
 ) : FrameLayout(context) {
 
     private val density = resources.displayMetrics.density
@@ -88,7 +88,7 @@ class BoardCalibrationOverlayView(
                 cornerRadius = dp(12).toFloat()
                 setStroke(dp(1), Color.rgb(71, 85, 105))
             }
-            setOnClickListener { onCancel() }
+            setOnClickListener { onCancel(OverlayDismissPolicy.REASON_CANCEL_BUTTON) }
         }
 
         val saveButton = TextView(context).apply {
@@ -137,7 +137,7 @@ class BoardCalibrationOverlayView(
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-            onCancel()
+            onCancel(OverlayDismissPolicy.REASON_BACK_KEY)
             return true
         }
         return super.dispatchKeyEvent(event)

@@ -186,8 +186,11 @@ class OverlayService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         reclampBubbleToScreen()
-        dismissQuickMenu()
-        dismissCalibrationOverlay(restoreBubble = true)
+        dismissQuickMenu(reason = OverlayDismissPolicy.REASON_CONFIG_CHANGED)
+        dismissCalibrationOverlay(
+            restoreBubble = true,
+            reason = OverlayDismissPolicy.REASON_CONFIG_CHANGED
+        )
     }
 
     override fun onDestroy() {
@@ -198,7 +201,7 @@ class OverlayService : Service() {
         settingsObserverJob?.cancel()
         serviceScope.cancel()
         unregisterDisplayListener()
-        detachAllOverlayWindows()
+        detachAllOverlayWindows(reason = OverlayDismissPolicy.REASON_DESTROY)
         _isRunning.value = false
         if (runtimeAcquired) {
             ChessVisionRuntime.release()
@@ -264,7 +267,7 @@ class OverlayService : Service() {
             onTap = { onBubbleTapped() },
             onLongPress = { toggleQuickMenu() },
             onDragStart = {
-                dismissQuickMenu()
+                dismissQuickMenu(reason = OverlayDismissPolicy.REASON_DRAG_START)
                 val lp = bubbleParams
                 if (lp != null) {
                     dragOriginX = lp.x
@@ -311,8 +314,11 @@ class OverlayService : Service() {
     }
 
     private fun onBubbleTapped() {
-        dismissQuickMenu()
-        dismissCalibrationOverlay(restoreBubble = true)
+        dismissQuickMenu(reason = OverlayDismissPolicy.REASON_BUBBLE_TAP)
+        dismissCalibrationOverlay(
+            restoreBubble = true,
+            reason = OverlayDismissPolicy.REASON_BUBBLE_TAP
+        )
 
         val capture = runtime.captureController
         when (capture.state()) {
@@ -339,7 +345,10 @@ class OverlayService : Service() {
     }
 
     private suspend fun performTapAnalysis(runId: Long) {
-        dismissCalibrationOverlay(restoreBubble = false)
+        dismissCalibrationOverlay(
+            restoreBubble = false,
+            reason = OverlayDismissPolicy.REASON_ANALYSIS_START
+        )
         currentOverlayData = null
         arrowsView?.clear()
         arrowsView?.visibility = View.INVISIBLE
@@ -697,14 +706,16 @@ class OverlayService : Service() {
 
     private fun toggleQuickMenu() {
         if (quickMenuView != null) {
-            dismissQuickMenu()
+            dismissQuickMenu(reason = OverlayDismissPolicy.REASON_MENU_TOGGLE)
             return
         }
         val bubble = bubbleView ?: return
         val bParams = bubbleParams ?: return
 
         val backdrop = View(this).apply {
-            setOnClickListener { dismissQuickMenu() }
+            setOnClickListener {
+                dismissQuickMenu(reason = OverlayDismissPolicy.REASON_MENU_BACKDROP)
+            }
         }
         val backdropLp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -719,26 +730,26 @@ class OverlayService : Service() {
             context = this,
             onFlipOrientation = {
                 flipOrientation()
-                dismissQuickMenu()
+                dismissQuickMenu(reason = OverlayDismissPolicy.REASON_FLIP_ORIENTATION)
             },
             onSelectTurnMode = { mode ->
                 selectTurnMode(mode)
-                dismissQuickMenu()
+                dismissQuickMenu(reason = OverlayDismissPolicy.REASON_SELECT_TURN)
             },
             onCalibrateBoard = {
-                dismissQuickMenu()
+                dismissQuickMenu(reason = OverlayDismissPolicy.REASON_CALIBRATE_OPEN)
                 openCalibrationOverlay()
             },
             onClearBoardLock = {
                 clearBoardLock()
-                dismissQuickMenu()
+                dismissQuickMenu(reason = OverlayDismissPolicy.REASON_CLEAR_LOCK)
             },
             onClearArrows = {
                 clearArrows()
-                dismissQuickMenu()
+                dismissQuickMenu(reason = OverlayDismissPolicy.REASON_CLEAR_ARROWS)
             },
             onCloseOverlay = {
-                dismissQuickMenu()
+                dismissQuickMenu(reason = OverlayDismissPolicy.REASON_CLOSE_OVERLAY)
                 stopOverlayAndSelf()
             }
         )
@@ -794,7 +805,11 @@ class OverlayService : Service() {
         }
     }
 
-    private fun dismissQuickMenu() {
+    private fun dismissQuickMenu(reason: String) {
+        val hadMenu = quickMenuView != null || menuBackdropView != null
+        if (hadMenu) {
+            Log.d(OverlayDismissPolicy.LOG_TAG, "dismissQuickMenu reason=$reason")
+        }
         quickMenuView?.let { menu ->
             runCatching { windowManager.removeViewImmediate(menu) }
         }
@@ -853,7 +868,7 @@ class OverlayService : Service() {
         if (calibrationView != null) return
         activeAnalysisRunId++
         analysisJob?.cancel()
-        dismissQuickMenu()
+        dismissQuickMenu(reason = OverlayDismissPolicy.REASON_CALIBRATE_OPEN)
         clearArrows()
 
         val (screenW, screenH) = currentScreenSize()
@@ -881,8 +896,8 @@ class OverlayService : Service() {
             onSave = { rect, windowOffsetX, windowOffsetY ->
                 onCalibrationSaveRequested(rect, windowOffsetX, windowOffsetY)
             },
-            onCancel = {
-                dismissCalibrationOverlay(restoreBubble = true)
+            onCancel = { cancelReason ->
+                dismissCalibrationOverlay(restoreBubble = true, reason = cancelReason)
             }
         )
 
@@ -916,11 +931,21 @@ class OverlayService : Service() {
         }
     }
 
-    private fun dismissCalibrationOverlay(restoreBubble: Boolean = false) {
-        calibrationView?.let { view ->
-            runCatching { windowManager.removeViewImmediate(view) }
-        }
+    private fun dismissCalibrationOverlay(
+        restoreBubble: Boolean = false,
+        reason: String
+    ) {
+        val existing = calibrationView ?: return
+        Log.d(OverlayDismissPolicy.LOG_TAG, "dismissCalibration reason=$reason")
+        runCatching { windowManager.removeViewImmediate(existing) }
         calibrationView = null
+        if (OverlayDismissPolicy.shouldShowCalibrationDismissDebugToast(
+                reason = reason,
+                saveDebugFrames = settingsRepository.settings.value.saveDebugFrames
+            )
+        ) {
+            showShortToast(OverlayDismissPolicy.formatCalibrationDismissDebugToast(reason))
+        }
         if (restoreBubble) {
             bubbleView?.visibility = View.VISIBLE
             syncUiState()
@@ -933,7 +958,10 @@ class OverlayService : Service() {
         windowOffsetY: Int
     ) {
         // Close calibration window strictly before any frame capture.
-        dismissCalibrationOverlay(restoreBubble = false)
+        dismissCalibrationOverlay(
+            restoreBubble = false,
+            reason = OverlayDismissPolicy.REASON_SAVE
+        )
 
         val previousSave = calibrationSaveJob
         calibrationSaveJob = serviceScope.launch {
@@ -1123,9 +1151,10 @@ class OverlayService : Service() {
             override fun onDisplayAdded(displayId: Int) = Unit
             override fun onDisplayRemoved(displayId: Int) = Unit
             override fun onDisplayChanged(displayId: Int) {
+                val reason = OverlayDismissPolicy.displayChangedReason(displayId)
                 reclampBubbleToScreen()
-                dismissQuickMenu()
-                dismissCalibrationOverlay(restoreBubble = true)
+                dismissQuickMenu(reason = reason)
+                dismissCalibrationOverlay(restoreBubble = true, reason = reason)
             }
         }
         dm.registerDisplayListener(listener, null)
@@ -1140,9 +1169,9 @@ class OverlayService : Service() {
         displayListener = null
     }
 
-    private fun detachAllOverlayWindows() {
-        dismissCalibrationOverlay(restoreBubble = false)
-        dismissQuickMenu()
+    private fun detachAllOverlayWindows(reason: String) {
+        dismissCalibrationOverlay(restoreBubble = false, reason = reason)
+        dismissQuickMenu(reason = reason)
         bubbleView?.let { view ->
             runCatching { windowManager.removeViewImmediate(view) }
         }
@@ -1183,7 +1212,7 @@ class OverlayService : Service() {
         prewarmJob?.cancel()
         analysisJob?.cancel()
         calibrationSaveJob?.cancel()
-        detachAllOverlayWindows()
+        detachAllOverlayWindows(reason = OverlayDismissPolicy.REASON_STOP)
         _isRunning.value = false
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
