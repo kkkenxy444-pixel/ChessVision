@@ -36,6 +36,7 @@ import com.chessvision.app.core.TurnMode
 import com.chessvision.app.engine.ChessEngine
 import com.chessvision.app.engine.EngineStatus
 import com.chessvision.app.engine.MoveCandidate
+import com.chessvision.app.recognition.RecognitionDiagnostics
 import com.chessvision.app.recognition.RecognitionResult
 import com.chessvision.app.runtime.ChessVisionRuntime
 import kotlinx.coroutines.CancellationException
@@ -91,6 +92,7 @@ class OverlayService : Service() {
     private var lastResolvedSide: FenPosition.Side = FenPosition.Side.WHITE
     private var currentOverlayData: MoveOverlayData? = null
     private var displayListener: DisplayManager.DisplayListener? = null
+    private val boardLockTracker = BoardLockTracker()
 
     private val visibilityTarget = object : OverlayVisibilityTarget {
         override var isBubbleVisible: Boolean
@@ -337,6 +339,7 @@ class OverlayService : Service() {
         val settings = settingsRepository.settings.value
         var outcomeLabel = "aborted"
         var finishedTiming: TapAnalysisTiming? = null
+        var lastDiagnostics = RecognitionDiagnostics()
 
         try {
             val outcome = OverlayCaptureVisibilityHelper.withOverlaysHiddenForCapture(visibilityTarget) {
@@ -348,7 +351,8 @@ class OverlayService : Service() {
                         settings = settings,
                         discardCached = attemptIndex == 0,
                         isFinalAttempt = attemptIndex > 0,
-                        timing = timing
+                        timing = timing,
+                        onDiagnostics = { diag -> lastDiagnostics = diag }
                     )
                 }
             }
@@ -357,13 +361,28 @@ class OverlayService : Service() {
                 return
             }
 
+            val lockTransition = boardLockTracker.onTapCompleted(
+                currentLock = settings.boardLock,
+                frameWidth = lastDiagnostics.frameWidth,
+                frameHeight = lastDiagnostics.frameHeight,
+                diagnostics = lastDiagnostics
+            )
+            if (lockTransition.lockChanged) {
+                settingsRepository.update { it.copy(boardLock = lockTransition.nextLock) }
+            }
+            val lockWarningToast = lockTransition.warningToast
+
             val validRec = when (outcome) {
                 is OverlayValidationOutcome.Rejected -> {
                     outcomeLabel = "rejected"
-                    showShortToast(outcome.message)
+                    showShortToast(lockWarningToast ?: outcome.message)
                     return
                 }
                 is OverlayValidationOutcome.Valid -> outcome.recognition
+            }
+
+            if (lockWarningToast != null) {
+                showShortToast(lockWarningToast)
             }
 
             lastDetectedOrientation = validRec.orientation
@@ -428,12 +447,14 @@ class OverlayService : Service() {
                 outcomeLabel = "success"
                 val snapshot = timing.finish(outcomeLabel)
                 finishedTiming = snapshot
-                if (settings.saveDebugFrames) {
-                    showShortToast(snapshot.formatDebugToast())
-                } else {
-                    showShortToast(
-                        OverlayTurnResolver.formatTurnLabel(validRec.fen.sideToMove, settings.turnMode)
-                    )
+                if (lockWarningToast == null) {
+                    if (settings.saveDebugFrames) {
+                        showShortToast(snapshot.formatDebugToast())
+                    } else {
+                        showShortToast(
+                            OverlayTurnResolver.formatTurnLabel(validRec.fen.sideToMove, settings.turnMode)
+                        )
+                    }
                 }
             }.onFailure { err ->
                 finalApplied = true
@@ -484,7 +505,8 @@ class OverlayService : Service() {
         settings: AppSettings,
         discardCached: Boolean,
         isFinalAttempt: Boolean,
-        timing: OverlayTimingTracker
+        timing: OverlayTimingTracker,
+        onDiagnostics: (RecognitionDiagnostics) -> Unit
     ): OverlayValidationOutcome? {
         val frameStartMs = SystemClock.elapsedRealtime()
         val capture = runtime.captureController
@@ -531,12 +553,22 @@ class OverlayService : Service() {
                     runtime.recognizer.warmUp(settings.cpuUsageMode.onnxThreads)
                 }
                 frame.consume { bitmap ->
-                    val rawRecognition = runtime.recognizer.recognize(
+                    val activeLock = settings.boardLock
+                    val lockedCorners = activeLock?.toPixelCorners(bitmap.width, bitmap.height)
+                    val lockedFingerprint = if (lockedCorners != null) activeLock.colorFingerprint else null
+                    val isManualLock = lockedCorners != null && activeLock.isManual
+
+                    val recognitionOutcome = runtime.recognizer.recognizeWithDiagnostics(
                         bitmap = bitmap,
                         sideToMove = initialSide,
                         confidenceThreshold = settings.confidenceThreshold,
-                        orientationMode = settings.orientationMode
+                        orientationMode = settings.orientationMode,
+                        lockedCorners = lockedCorners,
+                        lockedColorFingerprint = lockedFingerprint,
+                        isManualLock = isManualLock
                     )
+                    onDiagnostics(recognitionOutcome.diagnostics)
+                    val rawRecognition = recognitionOutcome.result
                     val recognition = rawRecognition?.let {
                         OverlayTurnResolver.applyTurn(it, settings.turnMode)
                     }

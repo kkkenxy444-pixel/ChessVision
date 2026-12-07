@@ -2,6 +2,8 @@ package com.chessvision.app.recognition
 
 import android.content.Context
 import android.graphics.Bitmap
+import com.chessvision.app.core.BoardColorFingerprint
+import com.chessvision.app.core.BoardLockMode
 import com.chessvision.app.core.FenPosition
 import com.chessvision.app.core.OrientationMode
 import kotlinx.coroutines.CoroutineDispatcher
@@ -11,6 +13,7 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Contract for offline chessboard recognition from in-memory frames or grayscale buffers.
@@ -22,14 +25,20 @@ interface BoardRecognizer : AutoCloseable {
         bitmap: Bitmap,
         sideToMove: FenPosition.Side = FenPosition.Side.WHITE,
         confidenceThreshold: Float = RecognitionPostProcessor.CONFIDENCE_FLOOR,
-        orientationMode: OrientationMode = OrientationMode.AUTO
+        orientationMode: OrientationMode = OrientationMode.AUTO,
+        lockedCorners: BoardCorners? = null,
+        lockedColorFingerprint: BoardColorFingerprint? = null,
+        isManualLock: Boolean = false
     ): RecognitionResult?
 
     suspend fun recognizeGray(
         gray: GrayImage,
         sideToMove: FenPosition.Side = FenPosition.Side.WHITE,
         confidenceThreshold: Float = RecognitionPostProcessor.CONFIDENCE_FLOOR,
-        orientationMode: OrientationMode = OrientationMode.AUTO
+        orientationMode: OrientationMode = OrientationMode.AUTO,
+        lockedCorners: BoardCorners? = null,
+        lockedColorFingerprint: BoardColorFingerprint? = null,
+        isManualLock: Boolean = false
     ): RecognitionResult?
 }
 
@@ -74,26 +83,309 @@ class ChessBoardRecognizer(
         bitmap: Bitmap,
         sideToMove: FenPosition.Side,
         confidenceThreshold: Float,
-        orientationMode: OrientationMode
-    ): RecognitionResult? = withContext(computeDispatcher) {
+        orientationMode: OrientationMode,
+        lockedCorners: BoardCorners?,
+        lockedColorFingerprint: BoardColorFingerprint?,
+        isManualLock: Boolean
+    ): RecognitionResult? = recognizeWithDiagnostics(
+        bitmap = bitmap,
+        sideToMove = sideToMove,
+        confidenceThreshold = confidenceThreshold,
+        orientationMode = orientationMode,
+        lockedCorners = lockedCorners,
+        lockedColorFingerprint = lockedColorFingerprint,
+        isManualLock = isManualLock
+    ).result
+
+    suspend fun recognizeWithDiagnostics(
+        bitmap: Bitmap,
+        sideToMove: FenPosition.Side = FenPosition.Side.WHITE,
+        confidenceThreshold: Float = RecognitionPostProcessor.CONFIDENCE_FLOOR,
+        orientationMode: OrientationMode = OrientationMode.AUTO,
+        lockedCorners: BoardCorners? = null,
+        lockedColorFingerprint: BoardColorFingerprint? = null,
+        isManualLock: Boolean = false
+    ): RecognitionOutcome = withContext(computeDispatcher) {
         val gray = BitmapConverter.toGrayImage(bitmap)
-        recognizeGrayInternal(gray, sideToMove, confidenceThreshold, orientationMode)
+        val scaledLocked = lockedCorners?.let {
+            scaleCornersToGray(it, bitmap.width, bitmap.height, gray.width, gray.height)
+        }
+        recognizeGrayWithDiagnosticsInternal(
+            gray = gray,
+            sideToMove = sideToMove,
+            confidenceThreshold = confidenceThreshold,
+            orientationMode = orientationMode,
+            lockedCorners = scaledLocked,
+            lockedColorFingerprint = lockedColorFingerprint,
+            isManualLock = isManualLock
+        )
     }
 
     override suspend fun recognizeGray(
         gray: GrayImage,
         sideToMove: FenPosition.Side,
         confidenceThreshold: Float,
-        orientationMode: OrientationMode
-    ): RecognitionResult? = withContext(computeDispatcher) {
-        recognizeGrayInternal(gray, sideToMove, confidenceThreshold, orientationMode)
+        orientationMode: OrientationMode,
+        lockedCorners: BoardCorners?,
+        lockedColorFingerprint: BoardColorFingerprint?,
+        isManualLock: Boolean
+    ): RecognitionResult? = recognizeGrayWithDiagnostics(
+        gray = gray,
+        sideToMove = sideToMove,
+        confidenceThreshold = confidenceThreshold,
+        orientationMode = orientationMode,
+        lockedCorners = lockedCorners,
+        lockedColorFingerprint = lockedColorFingerprint,
+        isManualLock = isManualLock
+    ).result
+
+    suspend fun recognizeGrayWithDiagnostics(
+        gray: GrayImage,
+        sideToMove: FenPosition.Side = FenPosition.Side.WHITE,
+        confidenceThreshold: Float = RecognitionPostProcessor.CONFIDENCE_FLOOR,
+        orientationMode: OrientationMode = OrientationMode.AUTO,
+        lockedCorners: BoardCorners? = null,
+        lockedColorFingerprint: BoardColorFingerprint? = null,
+        isManualLock: Boolean = false
+    ): RecognitionOutcome = withContext(computeDispatcher) {
+        recognizeGrayWithDiagnosticsInternal(
+            gray = gray,
+            sideToMove = sideToMove,
+            confidenceThreshold = confidenceThreshold,
+            orientationMode = orientationMode,
+            lockedCorners = lockedCorners,
+            lockedColorFingerprint = lockedColorFingerprint,
+            isManualLock = isManualLock
+        )
     }
 
     override fun close() {
         classifier.close()
     }
 
-    private fun recognizeGrayInternal(
+    private fun recognizeGrayWithDiagnosticsInternal(
+        gray: GrayImage,
+        sideToMove: FenPosition.Side,
+        confidenceThreshold: Float,
+        orientationMode: OrientationMode,
+        lockedCorners: BoardCorners?,
+        lockedColorFingerprint: BoardColorFingerprint?,
+        isManualLock: Boolean
+    ): RecognitionOutcome {
+        if (lockedCorners != null) {
+            return recognizeWithLock(
+                gray = gray,
+                lockedCorners = lockedCorners,
+                lockedColorFingerprint = lockedColorFingerprint,
+                isManualLock = isManualLock,
+                sideToMove = sideToMove,
+                confidenceThreshold = confidenceThreshold,
+                orientationMode = orientationMode
+            )
+        }
+
+        val full = recognizeGrayFullPipeline(
+            gray = gray,
+            sideToMove = sideToMove,
+            confidenceThreshold = confidenceThreshold,
+            orientationMode = orientationMode
+        )?.let {
+            enrichWithBoardMetrics(
+                gray = gray,
+                result = it,
+                path = RecognitionPath.FULL_PIPELINE,
+                lockValidationFailed = false
+            )
+        }
+        return RecognitionOutcome(
+            result = full,
+            diagnostics = RecognitionDiagnostics(
+                path = RecognitionPath.FULL_PIPELINE,
+                boardness = full?.boardnessScore,
+                lockValidationFailed = false,
+                manualLockFallbackTriggered = false,
+                lockedAreaBoardness = null,
+                lockMode = BoardLockMode.NONE,
+                frameWidth = gray.width,
+                frameHeight = gray.height
+            )
+        )
+    }
+
+    private fun recognizeWithLock(
+        gray: GrayImage,
+        lockedCorners: BoardCorners,
+        lockedColorFingerprint: BoardColorFingerprint?,
+        isManualLock: Boolean,
+        sideToMove: FenPosition.Side,
+        confidenceThreshold: Float,
+        orientationMode: OrientationMode
+    ): RecognitionOutcome {
+        val lockMode = if (isManualLock) BoardLockMode.MANUAL else BoardLockMode.AUTO
+        val validGeometry = lockedCorners.width >= MIN_LOCKED_BOARD_PX &&
+            lockedCorners.height >= MIN_LOCKED_BOARD_PX
+
+        var lockedAreaBoardness: Float? = null
+        if (validGeometry) {
+            val maxShiftPx = BoardDetector.lockedSnapMaxShiftPx(lockedCorners)
+            val snapped = BoardDetector.snapCorners(gray, lockedCorners, maxShiftPx = maxShiftPx)
+            val snappedBoardness = BoardDetector.boardness(gray, snapped)
+            lockedAreaBoardness = snappedBoardness
+            val snappedFingerprint = BoardDetector.extractColorFingerprint(gray, snapped)
+            val boardnessOk = snappedBoardness >= MIN_LOCKED_BOARDNESS
+            val fingerprintOk = lockedColorFingerprint == null ||
+                (snappedFingerprint != null && snappedFingerprint.matches(lockedColorFingerprint))
+
+            if (boardnessOk && fingerprintOk) {
+                val singleRead = readAll(gray, listOf(snapped)).firstOrNull()
+                if (singleRead != null) {
+                    val fastResult = RecognitionPostProcessor.buildRecognitionResult(
+                        prediction = singleRead.prediction,
+                        corners = singleRead.corners,
+                        frameWidth = gray.width,
+                        frameHeight = gray.height,
+                        contested = false,
+                        sideToMove = sideToMove,
+                        confidenceThreshold = confidenceThreshold,
+                        orientationMode = orientationMode
+                    ).copy(
+                        recognitionPath = RecognitionPath.LOCKED_FAST_PATH,
+                        boardnessScore = snappedBoardness,
+                        lockValidationFailed = false,
+                        colorFingerprint = snappedFingerprint
+                    )
+
+                    if (fastResult.plausible) {
+                        return RecognitionOutcome(
+                            result = fastResult,
+                            diagnostics = RecognitionDiagnostics(
+                                path = RecognitionPath.LOCKED_FAST_PATH,
+                                boardness = snappedBoardness,
+                                lockValidationFailed = false,
+                                manualLockFallbackTriggered = false,
+                                lockedAreaBoardness = snappedBoardness,
+                                lockMode = lockMode,
+                                frameWidth = gray.width,
+                                frameHeight = gray.height
+                            )
+                        )
+                    }
+
+                    if (isManualLock) {
+                        val fallback = recognizeGrayFullPipeline(
+                            gray = gray,
+                            sideToMove = sideToMove,
+                            confidenceThreshold = confidenceThreshold,
+                            orientationMode = orientationMode
+                        )?.let {
+                            enrichWithBoardMetrics(
+                                gray = gray,
+                                result = it,
+                                path = RecognitionPath.LOCKED_FALLBACK,
+                                lockValidationFailed = true
+                            )
+                        }
+                        val chosen = fallback ?: fastResult.copy(
+                            recognitionPath = RecognitionPath.LOCKED_FALLBACK,
+                            lockValidationFailed = true
+                        )
+                        return RecognitionOutcome(
+                            result = chosen,
+                            diagnostics = RecognitionDiagnostics(
+                                path = RecognitionPath.LOCKED_FALLBACK,
+                                boardness = chosen.boardnessScore ?: snappedBoardness,
+                                lockValidationFailed = true,
+                                manualLockFallbackTriggered = true,
+                                lockedAreaBoardness = snappedBoardness,
+                                lockMode = lockMode,
+                                frameWidth = gray.width,
+                                frameHeight = gray.height
+                            )
+                        )
+                    }
+
+                    val failedFast = fastResult.copy(lockValidationFailed = true)
+                    return RecognitionOutcome(
+                        result = failedFast,
+                        diagnostics = RecognitionDiagnostics(
+                            path = RecognitionPath.LOCKED_FAST_PATH,
+                            boardness = snappedBoardness,
+                            lockValidationFailed = true,
+                            manualLockFallbackTriggered = false,
+                            lockedAreaBoardness = snappedBoardness,
+                            lockMode = lockMode,
+                            frameWidth = gray.width,
+                            frameHeight = gray.height
+                        )
+                    )
+                }
+            }
+        }
+
+        val fallback = recognizeGrayFullPipeline(
+            gray = gray,
+            sideToMove = sideToMove,
+            confidenceThreshold = confidenceThreshold,
+            orientationMode = orientationMode
+        )?.let {
+            enrichWithBoardMetrics(
+                gray = gray,
+                result = it,
+                path = RecognitionPath.LOCKED_FALLBACK,
+                lockValidationFailed = true
+            )
+        }
+        return RecognitionOutcome(
+            result = fallback,
+            diagnostics = RecognitionDiagnostics(
+                path = RecognitionPath.LOCKED_FALLBACK,
+                boardness = fallback?.boardnessScore ?: lockedAreaBoardness,
+                lockValidationFailed = true,
+                manualLockFallbackTriggered = isManualLock,
+                lockedAreaBoardness = lockedAreaBoardness,
+                lockMode = lockMode,
+                frameWidth = gray.width,
+                frameHeight = gray.height
+            )
+        )
+    }
+
+    private fun enrichWithBoardMetrics(
+        gray: GrayImage,
+        result: RecognitionResult,
+        path: RecognitionPath,
+        lockValidationFailed: Boolean
+    ): RecognitionResult {
+        val boardness = BoardDetector.boardness(gray, result.corners)
+        val fingerprint = BoardDetector.extractColorFingerprint(gray, result.corners)
+        return result.copy(
+            recognitionPath = path,
+            boardnessScore = boardness,
+            lockValidationFailed = lockValidationFailed,
+            colorFingerprint = fingerprint
+        )
+    }
+
+    private fun scaleCornersToGray(
+        corners: BoardCorners,
+        srcWidth: Int,
+        srcHeight: Int,
+        dstWidth: Int,
+        dstHeight: Int
+    ): BoardCorners {
+        if (srcWidth == dstWidth && srcHeight == dstHeight) return corners
+        if (srcWidth <= 0 || srcHeight <= 0 || dstWidth <= 0 || dstHeight <= 0) return corners
+        val sx = dstWidth.toFloat() / srcWidth.toFloat()
+        val sy = dstHeight.toFloat() / srcHeight.toFloat()
+        return BoardCorners(
+            x0 = (corners.x0 * sx).roundToInt(),
+            y0 = (corners.y0 * sy).roundToInt(),
+            x1 = (corners.x1 * sx).roundToInt(),
+            y1 = (corners.y1 * sy).roundToInt()
+        )
+    }
+
+    private fun recognizeGrayFullPipeline(
         gray: GrayImage,
         sideToMove: FenPosition.Side,
         confidenceThreshold: Float,
@@ -231,6 +523,8 @@ class ChessBoardRecognizer(
     companion object {
         private const val MAX_SCAN_PASSES = 3
         private const val SETTLED_BOARDNESS = 0.8f
+        private const val MIN_LOCKED_BOARDNESS = BoardDetector.MIN_BOARDNESS
+        private const val MIN_LOCKED_BOARD_PX = 48
         private const val CONTEST_MARGIN = 0.03f
 
         fun create(context: Context): ChessBoardRecognizer {

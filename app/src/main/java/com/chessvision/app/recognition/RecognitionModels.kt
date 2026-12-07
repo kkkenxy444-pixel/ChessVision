@@ -1,8 +1,41 @@
 package com.chessvision.app.recognition
 
+import com.chessvision.app.core.BoardColorFingerprint
+import com.chessvision.app.core.BoardLockMode
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.core.FenPosition
 import com.chessvision.app.core.SquareContent
+
+/**
+ * Execution path taken by [ChessBoardRecognizer] for a given frame.
+ */
+enum class RecognitionPath(val label: String) {
+    FULL_PIPELINE("full"),
+    LOCKED_FAST_PATH("fast"),
+    LOCKED_FALLBACK("fallback")
+}
+
+/**
+ * Diagnostic metadata emitted alongside every recognition attempt, including when no board is found.
+ */
+data class RecognitionDiagnostics(
+    val path: RecognitionPath = RecognitionPath.FULL_PIPELINE,
+    val boardness: Float? = null,
+    val lockValidationFailed: Boolean = false,
+    val manualLockFallbackTriggered: Boolean = false,
+    val lockedAreaBoardness: Float? = null,
+    val lockMode: BoardLockMode = BoardLockMode.NONE,
+    val frameWidth: Int = 0,
+    val frameHeight: Int = 0
+)
+
+/**
+ * Combined recognition result and diagnostic metadata.
+ */
+data class RecognitionOutcome(
+    val result: RecognitionResult?,
+    val diagnostics: RecognitionDiagnostics
+)
 
 /**
  * Axis-aligned bounding box of a detected chessboard in grayscale image coordinates.
@@ -101,7 +134,11 @@ data class RecognitionResult(
     val corners: BoardCorners,
     val frameWidth: Int,
     val frameHeight: Int,
-    val manualOverrideMask: BooleanArray = BooleanArray(SquareContent.BOARD_SQUARES) { false }
+    val manualOverrideMask: BooleanArray = BooleanArray(SquareContent.BOARD_SQUARES) { false },
+    val recognitionPath: RecognitionPath = RecognitionPath.FULL_PIPELINE,
+    val boardnessScore: Float? = null,
+    val lockValidationFailed: Boolean = false,
+    val colorFingerprint: BoardColorFingerprint? = null
 ) {
     val hasManualEdits: Boolean
         get() = manualOverrideMask.any { it }
@@ -123,7 +160,11 @@ data class RecognitionResult(
             corners == other.corners &&
             frameWidth == other.frameWidth &&
             frameHeight == other.frameHeight &&
-            manualOverrideMask.contentEquals(other.manualOverrideMask)
+            manualOverrideMask.contentEquals(other.manualOverrideMask) &&
+            recognitionPath == other.recognitionPath &&
+            boardnessScore == other.boardnessScore &&
+            lockValidationFailed == other.lockValidationFailed &&
+            colorFingerprint == other.colorFingerprint
     }
 
     override fun hashCode(): Int {
@@ -142,6 +183,10 @@ data class RecognitionResult(
         result = 31 * result + frameWidth
         result = 31 * result + frameHeight
         result = 31 * result + manualOverrideMask.contentHashCode()
+        result = 31 * result + recognitionPath.hashCode()
+        result = 31 * result + (boardnessScore?.hashCode() ?: 0)
+        result = 31 * result + lockValidationFailed.hashCode()
+        result = 31 * result + (colorFingerprint?.hashCode() ?: 0)
         return result
     }
 }
