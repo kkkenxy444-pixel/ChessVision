@@ -1,7 +1,17 @@
 package com.chessvision.app.overlay
 
+import com.chessvision.app.core.BoardIgnoreRegion
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
+
+/**
+ * Editing mode active inside [BoardCalibrationOverlayView].
+ */
+enum class CalibrationMode {
+    BOARD_AREA,
+    IGNORE_REGIONS
+}
 
 /**
  * Interactive drag/resize handle hit-test result for the manual board calibration square.
@@ -21,6 +31,7 @@ enum class CalibrationHandle {
 object BoardCalibrationGeometry {
 
     const val DEFAULT_SIDE_FRACTION = 0.90f
+    const val MIN_IGNORE_REGION_FRACTION = 0.02f
 
     fun defaultSquareRect(viewWidth: Int, viewHeight: Int): ScreenRect {
         val w = viewWidth.coerceAtLeast(1).toFloat()
@@ -169,5 +180,85 @@ object BoardCalibrationGeometry {
             CalibrationHandle.MOVE,
             CalibrationHandle.NONE -> startRect
         }
+    }
+
+    /**
+     * Converts a dragged screen-space rectangle into a [BoardIgnoreRegion] in normalized `0..1`
+     * coordinates relative to [boardRect], clamping strictly inside the board. Returns `null` if
+     * the clamped region is smaller than [minFraction] on either axis.
+     */
+    fun screenRectToBoardRelativeRegion(
+        dragRect: ScreenRect,
+        boardRect: ScreenRect,
+        minFraction: Float = MIN_IGNORE_REGION_FRACTION
+    ): BoardIgnoreRegion? {
+        if (boardRect.width <= 0f || boardRect.height <= 0f) return null
+        if (!dragRect.left.isFinite() || !dragRect.top.isFinite() ||
+            !dragRect.right.isFinite() || !dragRect.bottom.isFinite()
+        ) {
+            return null
+        }
+
+        val rawLeft = min(dragRect.left, dragRect.right)
+        val rawRight = max(dragRect.left, dragRect.right)
+        val rawTop = min(dragRect.top, dragRect.bottom)
+        val rawBottom = max(dragRect.top, dragRect.bottom)
+
+        val clampedLeft = rawLeft.coerceIn(boardRect.left, boardRect.right)
+        val clampedRight = rawRight.coerceIn(boardRect.left, boardRect.right)
+        val clampedTop = rawTop.coerceIn(boardRect.top, boardRect.bottom)
+        val clampedBottom = rawBottom.coerceIn(boardRect.top, boardRect.bottom)
+
+        val leftFrac = ((clampedLeft - boardRect.left) / boardRect.width).coerceIn(0f, 1f)
+        val rightFrac = ((clampedRight - boardRect.left) / boardRect.width).coerceIn(0f, 1f)
+        val topFrac = ((clampedTop - boardRect.top) / boardRect.height).coerceIn(0f, 1f)
+        val bottomFrac = ((clampedBottom - boardRect.top) / boardRect.height).coerceIn(0f, 1f)
+
+        if (rightFrac - leftFrac < minFraction || bottomFrac - topFrac < minFraction) {
+            return null
+        }
+        return BoardIgnoreRegion(
+            leftFrac = leftFrac,
+            topFrac = topFrac,
+            rightFrac = rightFrac,
+            bottomFrac = bottomFrac
+        ).takeIf { it.isValid() }
+    }
+
+    /**
+     * Projects a board-relative [BoardIgnoreRegion] (`0..1`) onto screen/view coordinates inside [boardRect].
+     */
+    fun boardRelativeRegionToScreenRect(
+        region: BoardIgnoreRegion,
+        boardRect: ScreenRect
+    ): ScreenRect {
+        return ScreenRect(
+            left = boardRect.left + region.leftFrac * boardRect.width,
+            top = boardRect.top + region.topFrac * boardRect.height,
+            right = boardRect.left + region.rightFrac * boardRect.width,
+            bottom = boardRect.top + region.bottomFrac * boardRect.height
+        )
+    }
+
+    /**
+     * Returns the index of the topmost [BoardIgnoreRegion] hit by `(x, y)` (expanded by [padPx]
+     * for touch forgiveness), or `-1` if no region was hit.
+     */
+    fun hitTestIgnoreRegion(
+        x: Float,
+        y: Float,
+        regions: List<BoardIgnoreRegion>,
+        boardRect: ScreenRect,
+        padPx: Float = 0f
+    ): Int {
+        if (boardRect.width <= 0f || boardRect.height <= 0f) return -1
+        val pad = padPx.coerceAtLeast(0f)
+        for (idx in regions.indices.reversed()) {
+            val r = boardRelativeRegionToScreenRect(regions[idx], boardRect)
+            if (x in (r.left - pad)..(r.right + pad) && y in (r.top - pad)..(r.bottom + pad)) {
+                return idx
+            }
+        }
+        return -1
     }
 }

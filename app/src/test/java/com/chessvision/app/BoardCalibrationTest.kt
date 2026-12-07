@@ -1,5 +1,6 @@
 package com.chessvision.app
 
+import com.chessvision.app.core.BoardIgnoreRegion
 import com.chessvision.app.core.BoardLock
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.overlay.BoardCalibrationGeometry
@@ -277,5 +278,59 @@ class BoardCalibrationTest {
             CalibrationHandle.NONE,
             BoardCalibrationGeometry.hitTest(50f, 50f, base, handleRadius = 40f)
         )
+    }
+
+    @Test
+    fun `converts screen drag rects to board-relative ignore regions and back with clamping`() {
+        val board = ScreenRect(left = 60f, top = 480f, right = 1020f, bottom = 1440f) // 960x960
+
+        // Spectator badge at top-right corner (h8): x in [900..1020], y in [480..576]
+        val badgeDrag = ScreenRect(left = 900f, top = 480f, right = 1020f, bottom = 576f)
+        val region = BoardCalibrationGeometry.screenRectToBoardRelativeRegion(badgeDrag, board)
+        assertNotNull(region)
+        assertEquals(840f / 960f, region!!.leftFrac, 1e-5f)
+        assertEquals(0f, region.topFrac, 1e-5f)
+        assertEquals(1f, region.rightFrac, 1e-5f)
+        assertEquals(96f / 960f, region.bottomFrac, 1e-5f)
+
+        val projected = BoardCalibrationGeometry.boardRelativeRegionToScreenRect(region, board)
+        assertEquals(badgeDrag.left, projected.left, 0.01f)
+        assertEquals(badgeDrag.top, projected.top, 0.01f)
+        assertEquals(badgeDrag.right, projected.right, 0.01f)
+        assertEquals(badgeDrag.bottom, projected.bottom, 0.01f)
+
+        // Reverse drag direction (bottom-right -> top-left) extending outside board clamps cleanly inside [0, 1]
+        val reverseOvershoot = ScreenRect(left = 1150f, top = 600f, right = 924f, bottom = 400f)
+        val clamped = BoardCalibrationGeometry.screenRectToBoardRelativeRegion(reverseOvershoot, board)
+        assertNotNull(clamped)
+        assertEquals((924f - 60f) / 960f, clamped!!.leftFrac, 1e-5f)
+        assertEquals(0f, clamped.topFrac, 1e-5f)
+        assertEquals(1f, clamped.rightFrac, 1e-5f)
+        assertEquals((600f - 480f) / 960f, clamped.bottomFrac, 1e-5f)
+
+        // Tiny accidental tap (< 2% of board) is rejected
+        val tinyTap = ScreenRect(left = 500f, top = 700f, right = 505f, bottom = 705f)
+        assertNull(BoardCalibrationGeometry.screenRectToBoardRelativeRegion(tinyTap, board))
+
+        // Drag completely outside board is rejected
+        val outside = ScreenRect(left = 0f, top = 100f, right = 40f, bottom = 200f)
+        assertNull(BoardCalibrationGeometry.screenRectToBoardRelativeRegion(outside, board))
+    }
+
+    @Test
+    fun `hitTestIgnoreRegion selects topmost tapped region and returns -1 outside`() {
+        val board = ScreenRect(left = 60f, top = 480f, right = 1020f, bottom = 1440f)
+        val r0 = BoardIgnoreRegion(0.85f, 0f, 1f, 0.12f)
+        val r1 = BoardIgnoreRegion(0.88f, 0.02f, 0.98f, 0.10f) // overlaps r0
+        val regions = listOf(r0, r1)
+
+        // Point inside overlap -> returns topmost (index 1)
+        assertEquals(1, BoardCalibrationGeometry.hitTestIgnoreRegion(950f, 520f, regions, board))
+        // Point only in r0 -> returns index 0
+        assertEquals(0, BoardCalibrationGeometry.hitTestIgnoreRegion(880f, 490f, regions, board))
+        // Point slightly outside r0 edge within touch padding -> returns index 0
+        assertEquals(0, BoardCalibrationGeometry.hitTestIgnoreRegion(872f, 490f, regions, board, padPx = 10f))
+        // Point far away -> returns -1
+        assertEquals(-1, BoardCalibrationGeometry.hitTestIgnoreRegion(200f, 900f, regions, board, padPx = 10f))
     }
 }

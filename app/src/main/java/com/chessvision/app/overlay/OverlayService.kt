@@ -31,6 +31,7 @@ import com.chessvision.app.capture.CaptureState
 import com.chessvision.app.capture.DisplayMetricsCompat
 import com.chessvision.app.core.AppSettings
 import com.chessvision.app.core.AppSettingsRepository
+import com.chessvision.app.core.BoardIgnoreRegion
 import com.chessvision.app.core.BoardLock
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.core.FenPosition
@@ -925,11 +926,18 @@ class OverlayService : Service() {
             }
         }
 
+        val initialIgnoreRegions = if (initialBox != null) {
+            existingLock?.ignoreRegions.orEmpty()
+        } else {
+            emptyList()
+        }
+
         val calView = BoardCalibrationOverlayView(
             context = this,
             initialBox = initialBox,
-            onSave = { rect, windowOffsetX, windowOffsetY ->
-                onCalibrationSaveRequested(rect, windowOffsetX, windowOffsetY)
+            initialIgnoreRegions = initialIgnoreRegions,
+            onSave = { rect, ignoreRegions, windowOffsetX, windowOffsetY ->
+                onCalibrationSaveRequested(rect, ignoreRegions, windowOffsetX, windowOffsetY)
             },
             onCancel = { cancelReason ->
                 dismissCalibrationOverlay(restoreBubble = true, reason = cancelReason)
@@ -995,6 +1003,7 @@ class OverlayService : Service() {
 
     private fun onCalibrationSaveRequested(
         rect: ScreenRect,
+        ignoreRegions: List<BoardIgnoreRegion>,
         windowOffsetX: Int,
         windowOffsetY: Int
     ) {
@@ -1007,12 +1016,13 @@ class OverlayService : Service() {
         val previousSave = calibrationSaveJob
         calibrationSaveJob = serviceScope.launch {
             previousSave?.cancelAndJoin()
-            saveManualCalibration(rect, windowOffsetX, windowOffsetY)
+            saveManualCalibration(rect, ignoreRegions, windowOffsetX, windowOffsetY)
         }
     }
 
     private suspend fun saveManualCalibration(
         rect: ScreenRect,
+        ignoreRegions: List<BoardIgnoreRegion>,
         windowOffsetX: Int,
         windowOffsetY: Int
     ) {
@@ -1059,7 +1069,8 @@ class OverlayService : Service() {
                                     frameWidth = gray.width,
                                     frameHeight = gray.height,
                                     isManual = true,
-                                    colorFingerprint = fingerprint
+                                    colorFingerprint = fingerprint,
+                                    ignoreRegions = ignoreRegions
                                 )
                             }
                         }
@@ -1086,7 +1097,8 @@ class OverlayService : Service() {
                         frameWidth = metrics.width,
                         frameHeight = metrics.height,
                         isManual = true,
-                        colorFingerprint = null
+                        colorFingerprint = null,
+                        ignoreRegions = ignoreRegions
                     )
                 }
             }
