@@ -17,6 +17,7 @@ import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Choreographer
+import android.view.Display
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -99,6 +100,11 @@ class OverlayService : Service() {
     private var lastResolvedSide: FenPosition.Side = FenPosition.Side.WHITE
     private var currentOverlayData: MoveOverlayData? = null
     private var displayListener: DisplayManager.DisplayListener? = null
+    private var lastBubbleDisplaySnapshot: DisplaySnapshot? = null
+    private var quickMenuDisplaySnapshot: DisplaySnapshot? = null
+    private var quickMenuConfigSnapshot: ConfigSnapshot? = null
+    private var calibrationDisplaySnapshot: DisplaySnapshot? = null
+    private var calibrationConfigSnapshot: ConfigSnapshot? = null
     private val boardLockTracker = BoardLockTracker()
 
     private val visibilityTarget = object : OverlayVisibilityTarget {
@@ -185,12 +191,30 @@ class OverlayService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        reclampBubbleToScreen()
-        dismissQuickMenu(reason = OverlayDismissPolicy.REASON_CONFIG_CHANGED)
-        dismissCalibrationOverlay(
-            restoreBubble = true,
-            reason = OverlayDismissPolicy.REASON_CONFIG_CHANGED
-        )
+        val currentDisplay = currentDisplaySnapshot()
+        if (OverlayDismissPolicy.shouldHandleDisplayChanged(
+                displayId = Display.DEFAULT_DISPLAY,
+                previous = lastBubbleDisplaySnapshot,
+                current = currentDisplay
+            )
+        ) {
+            lastBubbleDisplaySnapshot = currentDisplay
+            reclampBubbleToScreen()
+        }
+        val currentConfig = configSnapshotFrom(newConfig)
+        if (quickMenuView != null &&
+            OverlayDismissPolicy.shouldDismissOnConfigChanged(quickMenuConfigSnapshot, currentConfig)
+        ) {
+            dismissQuickMenu(reason = OverlayDismissPolicy.REASON_CONFIG_CHANGED)
+        }
+        if (calibrationView != null &&
+            OverlayDismissPolicy.shouldDismissOnConfigChanged(calibrationConfigSnapshot, currentConfig)
+        ) {
+            dismissCalibrationOverlay(
+                restoreBubble = true,
+                reason = OverlayDismissPolicy.REASON_CONFIG_CHANGED
+            )
+        }
     }
 
     override fun onDestroy() {
@@ -300,6 +324,7 @@ class OverlayService : Service() {
             arrowsView = arrowView
             bubbleView = bubble
             bubbleParams = bubbleLp
+            lastBubbleDisplaySnapshot = currentDisplaySnapshot()
             syncUiState()
             true
         } catch (t: Throwable) {
@@ -799,6 +824,8 @@ class OverlayService : Service() {
             windowManager.addView(menu, menuLp)
             menuBackdropView = backdrop
             quickMenuView = menu
+            quickMenuDisplaySnapshot = currentDisplaySnapshot()
+            quickMenuConfigSnapshot = configSnapshotFrom(resources.configuration)
         } catch (_: Throwable) {
             runCatching { windowManager.removeViewImmediate(menu) }
             runCatching { windowManager.removeViewImmediate(backdrop) }
@@ -819,6 +846,8 @@ class OverlayService : Service() {
             runCatching { windowManager.removeViewImmediate(backdrop) }
         }
         menuBackdropView = null
+        quickMenuDisplaySnapshot = null
+        quickMenuConfigSnapshot = null
     }
 
     private fun flipOrientation() {
@@ -923,9 +952,13 @@ class OverlayService : Service() {
         try {
             windowManager.addView(calView, calLp)
             calibrationView = calView
+            calibrationDisplaySnapshot = currentDisplaySnapshot()
+            calibrationConfigSnapshot = configSnapshotFrom(resources.configuration)
         } catch (t: Throwable) {
             runCatching { windowManager.removeViewImmediate(calView) }
             calibrationView = null
+            calibrationDisplaySnapshot = null
+            calibrationConfigSnapshot = null
             bubbleView?.visibility = View.VISIBLE
             showShortToast(t.message ?: "Gagal membuka kalibrasi area papan.")
         }
@@ -939,6 +972,8 @@ class OverlayService : Service() {
         Log.d(OverlayDismissPolicy.LOG_TAG, "dismissCalibration reason=$reason")
         runCatching { windowManager.removeViewImmediate(existing) }
         calibrationView = null
+        calibrationDisplaySnapshot = null
+        calibrationConfigSnapshot = null
         if (OverlayDismissPolicy.shouldShowCalibrationDismissDebugToast(
                 reason = reason,
                 saveDebugFrames = settingsRepository.settings.value.saveDebugFrames
@@ -1145,16 +1180,65 @@ class OverlayService : Service() {
         }
     }
 
+    private fun currentDisplaySnapshot(): DisplaySnapshot {
+        val (screenW, screenH) = currentScreenSize()
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val rotation = dm.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: run {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.rotation
+        }
+        return DisplaySnapshot(
+            width = screenW,
+            height = screenH,
+            rotation = rotation
+        )
+    }
+
+    private fun configSnapshotFrom(config: Configuration): ConfigSnapshot {
+        return ConfigSnapshot(
+            orientation = config.orientation,
+            screenWidthDp = config.screenWidthDp,
+            screenHeightDp = config.screenHeightDp,
+            densityDpi = config.densityDpi
+        )
+    }
+
     private fun registerDisplayListener() {
         val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         val listener = object : DisplayManager.DisplayListener {
             override fun onDisplayAdded(displayId: Int) = Unit
             override fun onDisplayRemoved(displayId: Int) = Unit
             override fun onDisplayChanged(displayId: Int) {
+                if (displayId != Display.DEFAULT_DISPLAY) return
+                val current = currentDisplaySnapshot()
+                if (OverlayDismissPolicy.shouldHandleDisplayChanged(
+                        displayId = displayId,
+                        previous = lastBubbleDisplaySnapshot,
+                        current = current
+                    )
+                ) {
+                    lastBubbleDisplaySnapshot = current
+                    reclampBubbleToScreen()
+                }
                 val reason = OverlayDismissPolicy.displayChangedReason(displayId)
-                reclampBubbleToScreen()
-                dismissQuickMenu(reason = reason)
-                dismissCalibrationOverlay(restoreBubble = true, reason = reason)
+                if (quickMenuView != null &&
+                    OverlayDismissPolicy.shouldHandleDisplayChanged(
+                        displayId = displayId,
+                        previous = quickMenuDisplaySnapshot,
+                        current = current
+                    )
+                ) {
+                    dismissQuickMenu(reason = reason)
+                }
+                if (calibrationView != null &&
+                    OverlayDismissPolicy.shouldHandleDisplayChanged(
+                        displayId = displayId,
+                        previous = calibrationDisplaySnapshot,
+                        current = current
+                    )
+                ) {
+                    dismissCalibrationOverlay(restoreBubble = true, reason = reason)
+                }
             }
         }
         dm.registerDisplayListener(listener, null)

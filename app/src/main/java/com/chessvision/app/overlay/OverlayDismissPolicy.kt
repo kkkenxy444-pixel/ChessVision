@@ -1,12 +1,32 @@
 package com.chessvision.app.overlay
 
 /**
- * Pure dismissal reasons, logging tags, and debug-toast rules for overlay menus and
+ * Snapshot of physical display geometry and rotation for filtering spurious `onDisplayChanged` callbacks.
+ */
+data class DisplaySnapshot(
+    val width: Int,
+    val height: Int,
+    val rotation: Int
+)
+
+/**
+ * Snapshot of layout-affecting configuration properties for filtering spurious `onConfigurationChanged` callbacks.
+ */
+data class ConfigSnapshot(
+    val orientation: Int,
+    val screenWidthDp: Int,
+    val screenHeightDp: Int,
+    val densityDpi: Int
+)
+
+/**
+ * Pure dismissal policy, reasons, logging tags, and debug-toast rules for overlay menus and
  * the manual board calibration window.
  */
 object OverlayDismissPolicy {
 
     const val LOG_TAG = "ChessVisionOverlay"
+    const val DEFAULT_DISPLAY_ID = 0 // Matches android.view.Display.DEFAULT_DISPLAY
 
     const val REASON_SAVE = "save"
     const val REASON_CANCEL_BUTTON = "cancel_button"
@@ -42,4 +62,36 @@ object OverlayDismissPolicy {
 
     fun formatCalibrationDismissDebugToast(reason: String): String =
         "Kalibrasi ditutup: $reason"
+
+    /**
+     * Returns true only when [displayId] is the default physical display AND either its pixel
+     * dimensions or rotation actually changed compared to [previous]. Virtual displays (such as
+     * MediaProjection) and refresh-rate / brightness updates return false.
+     */
+    fun shouldHandleDisplayChanged(
+        displayId: Int,
+        previous: DisplaySnapshot?,
+        current: DisplaySnapshot
+    ): Boolean {
+        if (displayId != DEFAULT_DISPLAY_ID) return false
+        if (previous == null) return false
+        return previous.width != current.width ||
+            previous.height != current.height ||
+            previous.rotation != current.rotation
+    }
+
+    /**
+     * Returns true only when layout-affecting configuration properties (orientation, screen dp size,
+     * or densityDpi) actually changed compared to [previous].
+     */
+    fun shouldDismissOnConfigChanged(
+        previous: ConfigSnapshot?,
+        current: ConfigSnapshot
+    ): Boolean {
+        if (previous == null) return false
+        return previous.orientation != current.orientation ||
+            previous.screenWidthDp != current.screenWidthDp ||
+            previous.screenHeightDp != current.screenHeightDp ||
+            previous.densityDpi != current.densityDpi
+    }
 }
