@@ -123,3 +123,40 @@ object OverlayDismissPolicy {
         return nowMs - attachedAtMs >= graceWindowMs
     }
 }
+
+/**
+ * Pure stateful Back-key guard for [BoardCalibrationOverlayView]: ignores all Back events within
+ * the initial [graceWindowMs] after attach and only accepts `ACTION_UP` paired with a valid
+ * `ACTION_DOWN` received on the same window.
+ */
+class BackKeyDismissGuard(
+    private val graceWindowMs: Long = OverlayDismissPolicy.BACK_KEY_GRACE_WINDOW_MS
+) {
+    private var attachedAtMs: Long = 0L
+    private var sawBackDownOnWindow: Boolean = false
+
+    fun onAttached(nowMs: Long) {
+        attachedAtMs = nowMs
+        sawBackDownOnWindow = false
+    }
+
+    fun onBackDown(nowMs: Long, repeatCount: Int = 0) {
+        if (repeatCount == 0 &&
+            OverlayDismissPolicy.shouldRecordBackKeyDown(attachedAtMs, nowMs, graceWindowMs)
+        ) {
+            sawBackDownOnWindow = true
+        }
+    }
+
+    fun onBackUp(nowMs: Long, isCanceled: Boolean = false): Boolean {
+        val shouldDismiss = OverlayDismissPolicy.shouldDismissOnBackKeyUp(
+            attachedAtMs = attachedAtMs,
+            nowMs = nowMs,
+            sawBackDownOnWindow = sawBackDownOnWindow,
+            isCanceled = isCanceled,
+            graceWindowMs = graceWindowMs
+        )
+        sawBackDownOnWindow = false
+        return shouldDismiss
+    }
+}

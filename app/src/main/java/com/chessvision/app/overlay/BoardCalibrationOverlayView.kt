@@ -34,8 +34,9 @@ class BoardCalibrationOverlayView(
 
     private val density = resources.displayMetrics.density
     private val canvasView: CalibrationCanvasView
-    private var attachedAtMs: Long = SystemClock.elapsedRealtime()
-    private var sawBackDownOnWindow: Boolean = false
+    private val backKeyGuard = BackKeyDismissGuard().apply {
+        onAttached(SystemClock.elapsedRealtime())
+    }
 
     init {
         isFocusableInTouchMode = true
@@ -135,8 +136,7 @@ class BoardCalibrationOverlayView(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        attachedAtMs = SystemClock.elapsedRealtime()
-        sawBackDownOnWindow = false
+        backKeyGuard.onAttached(SystemClock.elapsedRealtime())
         requestFocus()
     }
 
@@ -145,22 +145,11 @@ class BoardCalibrationOverlayView(
             val nowMs = SystemClock.elapsedRealtime()
             when (event.action) {
                 KeyEvent.ACTION_DOWN -> {
-                    if (event.repeatCount == 0 &&
-                        OverlayDismissPolicy.shouldRecordBackKeyDown(attachedAtMs, nowMs)
-                    ) {
-                        sawBackDownOnWindow = true
-                    }
+                    backKeyGuard.onBackDown(nowMs = nowMs, repeatCount = event.repeatCount)
                     return true
                 }
                 KeyEvent.ACTION_UP -> {
-                    val shouldDismiss = OverlayDismissPolicy.shouldDismissOnBackKeyUp(
-                        attachedAtMs = attachedAtMs,
-                        nowMs = nowMs,
-                        sawBackDownOnWindow = sawBackDownOnWindow,
-                        isCanceled = event.isCanceled
-                    )
-                    sawBackDownOnWindow = false
-                    if (shouldDismiss) {
+                    if (backKeyGuard.onBackUp(nowMs = nowMs, isCanceled = event.isCanceled)) {
                         onCancel(OverlayDismissPolicy.REASON_BACK_KEY)
                     }
                     return true
