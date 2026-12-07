@@ -138,7 +138,8 @@ data class RecognitionResult(
     val recognitionPath: RecognitionPath = RecognitionPath.FULL_PIPELINE,
     val boardnessScore: Float? = null,
     val lockValidationFailed: Boolean = false,
-    val colorFingerprint: BoardColorFingerprint? = null
+    val colorFingerprint: BoardColorFingerprint? = null,
+    val unreliableSquareIndices: Set<Int> = emptySet()
 ) {
     val hasManualEdits: Boolean
         get() = manualOverrideMask.any { it }
@@ -164,7 +165,8 @@ data class RecognitionResult(
             recognitionPath == other.recognitionPath &&
             boardnessScore == other.boardnessScore &&
             lockValidationFailed == other.lockValidationFailed &&
-            colorFingerprint == other.colorFingerprint
+            colorFingerprint == other.colorFingerprint &&
+            unreliableSquareIndices == other.unreliableSquareIndices
     }
 
     override fun hashCode(): Int {
@@ -187,6 +189,7 @@ data class RecognitionResult(
         result = 31 * result + (boardnessScore?.hashCode() ?: 0)
         result = 31 * result + lockValidationFailed.hashCode()
         result = 31 * result + (colorFingerprint?.hashCode() ?: 0)
+        result = 31 * result + unreliableSquareIndices.hashCode()
         return result
     }
 }

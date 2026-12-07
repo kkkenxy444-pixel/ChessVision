@@ -177,7 +177,8 @@ object RecognitionPostProcessor {
         contested: Boolean,
         sideToMove: FenPosition.Side = FenPosition.Side.WHITE,
         confidenceThreshold: Float = CONFIDENCE_FLOOR,
-        orientationMode: OrientationMode = OrientationMode.AUTO
+        orientationMode: OrientationMode = OrientationMode.AUTO,
+        unreliableVisualSquares: Set<Int> = emptySet()
     ): RecognitionResult {
         val (resolvedPlacement, orientation) = when (orientationMode) {
             OrientationMode.AUTO -> FenComposer.resolveOrientation(prediction.placement)
@@ -198,6 +199,11 @@ object RecognitionPostProcessor {
         } else {
             prediction.confidences.copyOf()
         }
+        val orientedUnreliable = if (orientation == BoardOrientation.BLACK_BOTTOM) {
+            unreliableVisualSquares.map { SquareContent.BOARD_SQUARES - 1 - it }.toSet()
+        } else {
+            unreliableVisualSquares.toSet()
+        }
         val manualMask = BooleanArray(SquareContent.BOARD_SQUARES) { false }
 
         return evaluateResult(
@@ -212,7 +218,8 @@ object RecognitionPostProcessor {
             confidenceThreshold = confidenceThreshold,
             corners = corners,
             frameWidth = frameWidth,
-            frameHeight = frameHeight
+            frameHeight = frameHeight,
+            unreliableSquareIndices = orientedUnreliable
         )
     }
 
@@ -254,7 +261,8 @@ object RecognitionPostProcessor {
             confidenceThreshold = confidenceThreshold,
             corners = result.corners,
             frameWidth = result.frameWidth,
-            frameHeight = result.frameHeight
+            frameHeight = result.frameHeight,
+            unreliableSquareIndices = result.unreliableSquareIndices
         )
     }
 
@@ -279,7 +287,8 @@ object RecognitionPostProcessor {
             confidenceThreshold = confidenceThreshold,
             corners = result.corners,
             frameWidth = result.frameWidth,
-            frameHeight = result.frameHeight
+            frameHeight = result.frameHeight,
+            unreliableSquareIndices = result.unreliableSquareIndices
         )
     }
 
@@ -299,6 +308,9 @@ object RecognitionPostProcessor {
         val flippedMask = BooleanArray(result.manualOverrideMask.size) { i ->
             result.manualOverrideMask[result.manualOverrideMask.size - 1 - i]
         }
+        val flippedUnreliable = result.unreliableSquareIndices
+            .map { SquareContent.BOARD_SQUARES - 1 - it }
+            .toSet()
         val nextOrientation = if (result.orientation == BoardOrientation.WHITE_BOTTOM) {
             BoardOrientation.BLACK_BOTTOM
         } else {
@@ -319,7 +331,8 @@ object RecognitionPostProcessor {
             confidenceThreshold = confidenceThreshold,
             corners = result.corners,
             frameWidth = result.frameWidth,
-            frameHeight = result.frameHeight
+            frameHeight = result.frameHeight,
+            unreliableSquareIndices = flippedUnreliable
         )
     }
 
@@ -335,7 +348,8 @@ object RecognitionPostProcessor {
         confidenceThreshold: Float,
         corners: BoardCorners,
         frameWidth: Int,
-        frameHeight: Int
+        frameHeight: Int,
+        unreliableSquareIndices: Set<Int> = emptySet()
     ): RecognitionResult {
         val (meanConf, minConf) = computeModelConfidenceStats(squareConfidences, manualOverrideMask)
         val fen = FenComposer.composeFen(placement, sideToMove)
@@ -368,7 +382,8 @@ object RecognitionPostProcessor {
             corners = corners,
             frameWidth = frameWidth,
             frameHeight = frameHeight,
-            manualOverrideMask = manualOverrideMask
+            manualOverrideMask = manualOverrideMask,
+            unreliableSquareIndices = unreliableSquareIndices
         )
     }
 }

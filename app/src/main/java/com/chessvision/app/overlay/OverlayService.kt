@@ -604,6 +604,11 @@ class OverlayService : Service() {
                     val lockedCorners = activeLock?.toPixelCorners(bitmap.width, bitmap.height)
                     val lockedFingerprint = if (lockedCorners != null) activeLock.colorFingerprint else null
                     val isManualLock = lockedCorners != null && activeLock.isManual
+                    val ignoreRegions = if (lockedCorners != null) {
+                        activeLock.ignoreRegions
+                    } else {
+                        emptyList()
+                    }
 
                     val recognitionOutcome = runtime.recognizer.recognizeWithDiagnostics(
                         bitmap = bitmap,
@@ -612,7 +617,8 @@ class OverlayService : Service() {
                         orientationMode = settings.orientationMode,
                         lockedCorners = lockedCorners,
                         lockedColorFingerprint = lockedFingerprint,
-                        isManualLock = isManualLock
+                        isManualLock = isManualLock,
+                        ignoreRegions = ignoreRegions
                     )
                     onDiagnostics(recognitionOutcome.diagnostics)
                     val rawRecognition = recognitionOutcome.result

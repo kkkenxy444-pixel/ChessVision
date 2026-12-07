@@ -47,6 +47,54 @@ data class BoardColorFingerprint(
 }
 
 /**
+ * Normalized rectangular region (`0..1` relative to the board width/height) identifying an
+ * external overlay (such as a spectator eye badge) to be painted with square background luma
+ * prior to tile extraction.
+ */
+data class BoardIgnoreRegion(
+    val leftFrac: Float,
+    val topFrac: Float,
+    val rightFrac: Float,
+    val bottomFrac: Float
+) {
+    val widthFrac: Float
+        get() = rightFrac - leftFrac
+
+    val heightFrac: Float
+        get() = bottomFrac - topFrac
+
+    fun isValid(): Boolean {
+        return leftFrac.isFinite() &&
+            topFrac.isFinite() &&
+            rightFrac.isFinite() &&
+            bottomFrac.isFinite() &&
+            leftFrac in 0f..1f &&
+            topFrac in 0f..1f &&
+            rightFrac in 0f..1f &&
+            bottomFrac in 0f..1f &&
+            rightFrac > leftFrac &&
+            bottomFrac > topFrac
+    }
+
+    fun serialize(): String = "$leftFrac,$topFrac,$rightFrac,$bottomFrac"
+
+    companion object {
+        const val MAX_IGNORE_REGIONS = 3
+
+        fun deserialize(raw: String?): BoardIgnoreRegion? {
+            if (raw.isNullOrBlank()) return null
+            val parts = raw.split(',')
+            if (parts.size != 4) return null
+            val left = parts[0].toFloatOrNull() ?: return null
+            val top = parts[1].toFloatOrNull() ?: return null
+            val right = parts[2].toFloatOrNull() ?: return null
+            val bottom = parts[3].toFloatOrNull() ?: return null
+            return BoardIgnoreRegion(left, top, right, bottom).takeIf { it.isValid() }
+        }
+    }
+}
+
+/**
  * Persisted chessboard region lock stored as fractional coordinates (`0..1`) relative to the
  * captured frame dimensions, together with the reference frame size, manual/auto flag, and
  * optional light/dark square luma fingerprint.
@@ -62,7 +110,8 @@ data class BoardLock(
     val frameWidth: Int,
     val frameHeight: Int,
     val isManual: Boolean,
-    val colorFingerprint: BoardColorFingerprint? = null
+    val colorFingerprint: BoardColorFingerprint? = null,
+    val ignoreRegions: List<BoardIgnoreRegion> = emptyList()
 ) {
     val mode: BoardLockMode
         get() = if (isManual) BoardLockMode.MANUAL else BoardLockMode.AUTO
@@ -87,6 +136,8 @@ data class BoardLock(
         }
         if (rightFrac <= leftFrac || bottomFrac <= topFrac) return false
         if (colorFingerprint != null && !colorFingerprint.isValid()) return false
+        if (ignoreRegions.size > BoardIgnoreRegion.MAX_IGNORE_REGIONS) return false
+        if (ignoreRegions.any { !it.isValid() }) return false
         return true
     }
 
@@ -120,8 +171,11 @@ data class BoardLock(
     fun serialize(): String {
         val lightStr = colorFingerprint?.lightLuma?.toString().orEmpty()
         val darkStr = colorFingerprint?.darkLuma?.toString().orEmpty()
-        return listOf(
-            SERIALIZATION_VERSION,
+        val validRegions = ignoreRegions
+            .filter { it.isValid() }
+            .take(BoardIgnoreRegion.MAX_IGNORE_REGIONS)
+        val base = listOf(
+            if (validRegions.isEmpty()) SERIALIZATION_VERSION_V1 else SERIALIZATION_VERSION_V2,
             leftFrac.toString(),
             topFrac.toString(),
             rightFrac.toString(),
@@ -131,13 +185,22 @@ data class BoardLock(
             isManual.toString(),
             lightStr,
             darkStr
-        ).joinToString(FIELD_DELIMITER)
+        )
+        return if (validRegions.isEmpty()) {
+            base.joinToString(FIELD_DELIMITER)
+        } else {
+            val regionsField = validRegions.joinToString(REGION_DELIMITER) { it.serialize() }
+            (base + regionsField).joinToString(FIELD_DELIMITER)
+        }
     }
 
     companion object {
-        private const val SERIALIZATION_VERSION = "v1"
+        private const val SERIALIZATION_VERSION_V1 = "v1"
+        private const val SERIALIZATION_VERSION_V2 = "v2"
         private const val FIELD_DELIMITER = "|"
-        private const val FIELD_COUNT = 10
+        private const val REGION_DELIMITER = ";"
+        private const val FIELD_COUNT_V1 = 10
+        private const val FIELD_COUNT_V2 = 11
 
         /**
          * Creates a [BoardLock] from pixel [corners] in a frame of size [frameWidth] x [frameHeight].
@@ -147,7 +210,8 @@ data class BoardLock(
             frameWidth: Int,
             frameHeight: Int,
             isManual: Boolean,
-            colorFingerprint: BoardColorFingerprint? = null
+            colorFingerprint: BoardColorFingerprint? = null,
+            ignoreRegions: List<BoardIgnoreRegion> = emptyList()
         ): BoardLock? {
             if (frameWidth <= 0 || frameHeight <= 0) return null
             if (corners.width <= 0 || corners.height <= 0) return null
@@ -159,6 +223,9 @@ data class BoardLock(
             if (right <= left || bottom <= top) return null
 
             val validFingerprint = colorFingerprint?.takeIf { it.isValid() }
+            val validRegions = ignoreRegions
+                .filter { it.isValid() }
+                .take(BoardIgnoreRegion.MAX_IGNORE_REGIONS)
             val lock = BoardLock(
                 leftFrac = left,
                 topFrac = top,
@@ -167,19 +234,26 @@ data class BoardLock(
                 frameWidth = frameWidth,
                 frameHeight = frameHeight,
                 isManual = isManual,
-                colorFingerprint = validFingerprint
+                colorFingerprint = validFingerprint,
+                ignoreRegions = validRegions
             )
             return lock.takeIf { it.isValid() }
         }
 
         /**
-         * Decodes a persisted string produced by [serialize]. Returns `null` on blank, corrupt,
-         * unsupported, or out-of-range data.
+         * Decodes a persisted string produced by [serialize]. Supports both `v1` (without ignore
+         * regions) and `v2` (with ignore regions). Returns `null` on blank, corrupt, unsupported,
+         * or out-of-range data.
          */
         fun deserialize(raw: String?): BoardLock? {
             if (raw.isNullOrBlank()) return null
             val parts = raw.split(FIELD_DELIMITER)
-            if (parts.size != FIELD_COUNT || parts[0] != SERIALIZATION_VERSION) return null
+            val version = parts.firstOrNull() ?: return null
+            val hasRegionsField = when {
+                version == SERIALIZATION_VERSION_V1 && parts.size == FIELD_COUNT_V1 -> false
+                version == SERIALIZATION_VERSION_V2 && parts.size == FIELD_COUNT_V2 -> true
+                else -> return null
+            }
 
             val left = parts[1].toFloatOrNull() ?: return null
             val top = parts[2].toFloatOrNull() ?: return null
@@ -207,6 +281,19 @@ data class BoardLock(
                 else -> return null
             }
 
+            val regions = if (hasRegionsField && parts[10].isNotEmpty()) {
+                val regionTokens = parts[10].split(REGION_DELIMITER)
+                if (regionTokens.size > BoardIgnoreRegion.MAX_IGNORE_REGIONS) return null
+                val parsed = ArrayList<BoardIgnoreRegion>(regionTokens.size)
+                for (token in regionTokens) {
+                    val region = BoardIgnoreRegion.deserialize(token) ?: return null
+                    parsed.add(region)
+                }
+                parsed
+            } else {
+                emptyList()
+            }
+
             val lock = BoardLock(
                 leftFrac = left,
                 topFrac = top,
@@ -215,7 +302,8 @@ data class BoardLock(
                 frameWidth = width,
                 frameHeight = height,
                 isManual = isManual,
-                colorFingerprint = fingerprint
+                colorFingerprint = fingerprint,
+                ignoreRegions = regions
             )
             return lock.takeIf { it.isValid() }
         }

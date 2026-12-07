@@ -3,6 +3,7 @@ package com.chessvision.app.recognition
 import android.content.Context
 import android.graphics.Bitmap
 import com.chessvision.app.core.BoardColorFingerprint
+import com.chessvision.app.core.BoardIgnoreRegion
 import com.chessvision.app.core.BoardLockMode
 import com.chessvision.app.core.FenPosition
 import com.chessvision.app.core.OrientationMode
@@ -28,7 +29,8 @@ interface BoardRecognizer : AutoCloseable {
         orientationMode: OrientationMode = OrientationMode.AUTO,
         lockedCorners: BoardCorners? = null,
         lockedColorFingerprint: BoardColorFingerprint? = null,
-        isManualLock: Boolean = false
+        isManualLock: Boolean = false,
+        ignoreRegions: List<BoardIgnoreRegion> = emptyList()
     ): RecognitionResult?
 
     suspend fun recognizeGray(
@@ -38,7 +40,8 @@ interface BoardRecognizer : AutoCloseable {
         orientationMode: OrientationMode = OrientationMode.AUTO,
         lockedCorners: BoardCorners? = null,
         lockedColorFingerprint: BoardColorFingerprint? = null,
-        isManualLock: Boolean = false
+        isManualLock: Boolean = false,
+        ignoreRegions: List<BoardIgnoreRegion> = emptyList()
     ): RecognitionResult?
 }
 
@@ -57,7 +60,8 @@ class ChessBoardRecognizer(
 
     private data class CandidateRead(
         val prediction: TilePrediction,
-        val corners: BoardCorners
+        val corners: BoardCorners,
+        val unreliableVisualSquares: Set<Int> = emptySet()
     )
 
     private data class ScanCandidateResult(
@@ -86,7 +90,8 @@ class ChessBoardRecognizer(
         orientationMode: OrientationMode,
         lockedCorners: BoardCorners?,
         lockedColorFingerprint: BoardColorFingerprint?,
-        isManualLock: Boolean
+        isManualLock: Boolean,
+        ignoreRegions: List<BoardIgnoreRegion>
     ): RecognitionResult? = recognizeWithDiagnostics(
         bitmap = bitmap,
         sideToMove = sideToMove,
@@ -94,7 +99,8 @@ class ChessBoardRecognizer(
         orientationMode = orientationMode,
         lockedCorners = lockedCorners,
         lockedColorFingerprint = lockedColorFingerprint,
-        isManualLock = isManualLock
+        isManualLock = isManualLock,
+        ignoreRegions = ignoreRegions
     ).result
 
     suspend fun recognizeWithDiagnostics(
@@ -104,7 +110,8 @@ class ChessBoardRecognizer(
         orientationMode: OrientationMode = OrientationMode.AUTO,
         lockedCorners: BoardCorners? = null,
         lockedColorFingerprint: BoardColorFingerprint? = null,
-        isManualLock: Boolean = false
+        isManualLock: Boolean = false,
+        ignoreRegions: List<BoardIgnoreRegion> = emptyList()
     ): RecognitionOutcome = withContext(computeDispatcher) {
         val gray = BitmapConverter.toGrayImage(bitmap)
         val scaledLocked = lockedCorners?.let {
@@ -117,7 +124,8 @@ class ChessBoardRecognizer(
             orientationMode = orientationMode,
             lockedCorners = scaledLocked,
             lockedColorFingerprint = lockedColorFingerprint,
-            isManualLock = isManualLock
+            isManualLock = isManualLock,
+            ignoreRegions = ignoreRegions
         )
     }
 
@@ -128,7 +136,8 @@ class ChessBoardRecognizer(
         orientationMode: OrientationMode,
         lockedCorners: BoardCorners?,
         lockedColorFingerprint: BoardColorFingerprint?,
-        isManualLock: Boolean
+        isManualLock: Boolean,
+        ignoreRegions: List<BoardIgnoreRegion>
     ): RecognitionResult? = recognizeGrayWithDiagnostics(
         gray = gray,
         sideToMove = sideToMove,
@@ -136,7 +145,8 @@ class ChessBoardRecognizer(
         orientationMode = orientationMode,
         lockedCorners = lockedCorners,
         lockedColorFingerprint = lockedColorFingerprint,
-        isManualLock = isManualLock
+        isManualLock = isManualLock,
+        ignoreRegions = ignoreRegions
     ).result
 
     suspend fun recognizeGrayWithDiagnostics(
@@ -146,7 +156,8 @@ class ChessBoardRecognizer(
         orientationMode: OrientationMode = OrientationMode.AUTO,
         lockedCorners: BoardCorners? = null,
         lockedColorFingerprint: BoardColorFingerprint? = null,
-        isManualLock: Boolean = false
+        isManualLock: Boolean = false,
+        ignoreRegions: List<BoardIgnoreRegion> = emptyList()
     ): RecognitionOutcome = withContext(computeDispatcher) {
         recognizeGrayWithDiagnosticsInternal(
             gray = gray,
@@ -155,7 +166,8 @@ class ChessBoardRecognizer(
             orientationMode = orientationMode,
             lockedCorners = lockedCorners,
             lockedColorFingerprint = lockedColorFingerprint,
-            isManualLock = isManualLock
+            isManualLock = isManualLock,
+            ignoreRegions = ignoreRegions
         )
     }
 
@@ -170,7 +182,8 @@ class ChessBoardRecognizer(
         orientationMode: OrientationMode,
         lockedCorners: BoardCorners?,
         lockedColorFingerprint: BoardColorFingerprint?,
-        isManualLock: Boolean
+        isManualLock: Boolean,
+        ignoreRegions: List<BoardIgnoreRegion>
     ): RecognitionOutcome {
         if (lockedCorners != null) {
             return recognizeWithLock(
@@ -178,6 +191,7 @@ class ChessBoardRecognizer(
                 lockedCorners = lockedCorners,
                 lockedColorFingerprint = lockedColorFingerprint,
                 isManualLock = isManualLock,
+                ignoreRegions = ignoreRegions,
                 sideToMove = sideToMove,
                 confidenceThreshold = confidenceThreshold,
                 orientationMode = orientationMode
@@ -188,7 +202,8 @@ class ChessBoardRecognizer(
             gray = gray,
             sideToMove = sideToMove,
             confidenceThreshold = confidenceThreshold,
-            orientationMode = orientationMode
+            orientationMode = orientationMode,
+            ignoreRegions = ignoreRegions
         )?.let {
             enrichWithBoardMetrics(
                 gray = gray,
@@ -217,6 +232,7 @@ class ChessBoardRecognizer(
         lockedCorners: BoardCorners,
         lockedColorFingerprint: BoardColorFingerprint?,
         isManualLock: Boolean,
+        ignoreRegions: List<BoardIgnoreRegion>,
         sideToMove: FenPosition.Side,
         confidenceThreshold: Float,
         orientationMode: OrientationMode
@@ -237,7 +253,7 @@ class ChessBoardRecognizer(
                 (snappedFingerprint != null && snappedFingerprint.matches(lockedColorFingerprint))
 
             if (boardnessOk && fingerprintOk) {
-                val singleRead = readAll(gray, listOf(snapped)).firstOrNull()
+                val singleRead = readAll(gray, listOf(snapped), ignoreRegions).firstOrNull()
                 if (singleRead != null) {
                     val fastResult = RecognitionPostProcessor.buildRecognitionResult(
                         prediction = singleRead.prediction,
@@ -247,7 +263,8 @@ class ChessBoardRecognizer(
                         contested = false,
                         sideToMove = sideToMove,
                         confidenceThreshold = confidenceThreshold,
-                        orientationMode = orientationMode
+                        orientationMode = orientationMode,
+                        unreliableVisualSquares = singleRead.unreliableVisualSquares
                     ).copy(
                         recognitionPath = RecognitionPath.LOCKED_FAST_PATH,
                         boardnessScore = snappedBoardness,
@@ -276,7 +293,8 @@ class ChessBoardRecognizer(
                             gray = gray,
                             sideToMove = sideToMove,
                             confidenceThreshold = confidenceThreshold,
-                            orientationMode = orientationMode
+                            orientationMode = orientationMode,
+                            ignoreRegions = ignoreRegions
                         )?.let {
                             enrichWithBoardMetrics(
                                 gray = gray,
@@ -326,7 +344,8 @@ class ChessBoardRecognizer(
             gray = gray,
             sideToMove = sideToMove,
             confidenceThreshold = confidenceThreshold,
-            orientationMode = orientationMode
+            orientationMode = orientationMode,
+            ignoreRegions = ignoreRegions
         )?.let {
             enrichWithBoardMetrics(
                 gray = gray,
@@ -389,7 +408,8 @@ class ChessBoardRecognizer(
         gray: GrayImage,
         sideToMove: FenPosition.Side,
         confidenceThreshold: Float,
-        orientationMode: OrientationMode
+        orientationMode: OrientationMode,
+        ignoreRegions: List<BoardIgnoreRegion>
     ): RecognitionResult? {
         var working = gray
         var fallback: RecognitionResult? = null
@@ -401,7 +421,8 @@ class ChessBoardRecognizer(
                 frameHeight = gray.height,
                 sideToMove = sideToMove,
                 confidenceThreshold = confidenceThreshold,
-                orientationMode = orientationMode
+                orientationMode = orientationMode,
+                ignoreRegions = ignoreRegions
             ) ?: break
 
             if (scan.isSingleKingInvariantMet && scan.result.plausible) {
@@ -426,10 +447,11 @@ class ChessBoardRecognizer(
         frameHeight: Int,
         sideToMove: FenPosition.Side,
         confidenceThreshold: Float,
-        orientationMode: OrientationMode
+        orientationMode: OrientationMode,
+        ignoreRegions: List<BoardIgnoreRegion>
     ): ScanCandidateResult? {
         val boxes = firstLookBoxes(gray)
-        val reads = readAll(gray, boxes)
+        val reads = readAll(gray, boxes, ignoreRegions)
         val first = mostConfident(reads)
         if (first != null &&
             first.prediction.minConfidence >= confidenceThreshold &&
@@ -445,7 +467,8 @@ class ChessBoardRecognizer(
                 contested = false,
                 sideToMove = sideToMove,
                 confidenceThreshold = confidenceThreshold,
-                orientationMode = orientationMode
+                orientationMode = orientationMode,
+                unreliableVisualSquares = first.unreliableVisualSquares
             )
             return ScanCandidateResult(
                 result = result,
@@ -455,7 +478,7 @@ class ChessBoardRecognizer(
 
         val blurredBoxes = BoardDetector.findBlurredBoardCandidates(gray, boxes)
         if (blurredBoxes.isNotEmpty()) {
-            reads.addAll(readAll(gray, blurredBoxes))
+            reads.addAll(readAll(gray, blurredBoxes, ignoreRegions))
         }
 
         val best = mostConfident(reads) ?: return null
@@ -471,7 +494,8 @@ class ChessBoardRecognizer(
             contested = contested,
             sideToMove = sideToMove,
             confidenceThreshold = confidenceThreshold,
-            orientationMode = orientationMode
+            orientationMode = orientationMode,
+            unreliableVisualSquares = best.unreliableVisualSquares
         )
         return ScanCandidateResult(
             result = result,
@@ -485,14 +509,25 @@ class ChessBoardRecognizer(
         return if (snapped == corners) listOf(corners) else listOf(corners, snapped)
     }
 
-    private fun readAll(gray: GrayImage, boxes: List<BoardCorners>): MutableList<CandidateRead> {
+    private fun readAll(
+        gray: GrayImage,
+        boxes: List<BoardCorners>,
+        ignoreRegions: List<BoardIgnoreRegion>
+    ): MutableList<CandidateRead> {
         val reads = ArrayList<CandidateRead>(boxes.size)
         for (corners in boxes) {
             if (corners.width <= 0 || corners.height <= 0) continue
-            val tiles = TileExtractor.extractTiles(gray, corners)
+            val painted = BoardIgnoreRegionPainter.paintIgnoreRegions(gray, corners, ignoreRegions)
+            val tiles = TileExtractor.extractTiles(painted.image, corners)
             val probs = classifier.classifyTiles(tiles)
             val prediction = RecognitionPostProcessor.probsToTilePrediction(probs)
-            reads.add(CandidateRead(prediction = prediction, corners = corners))
+            reads.add(
+                CandidateRead(
+                    prediction = prediction,
+                    corners = corners,
+                    unreliableVisualSquares = painted.unreliableVisualSquares
+                )
+            )
         }
         return reads
     }
