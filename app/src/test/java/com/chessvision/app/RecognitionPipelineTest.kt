@@ -10,6 +10,7 @@ import com.chessvision.app.recognition.GrayImage
 import com.chessvision.app.recognition.RecognitionIssue
 import com.chessvision.app.recognition.RecognitionPostProcessor
 import com.chessvision.app.recognition.TileClassifier
+import com.chessvision.app.recognition.UncertainSquare
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -300,5 +301,56 @@ class RecognitionPipelineTest {
         val flippedBack = RecognitionPostProcessor.flipResultOrientation(manualBlack)
         assertEquals(BoardOrientation.WHITE_BOTTOM, flippedBack.orientation)
         assertEquals(SquareContent.WHITE_KING, flippedBack.squares[4])
+    }
+
+    @Test
+    fun `unreliable painted square is not counted uncertain when confidence stays at least 0_70`() {
+        // h8 (visual index 63) was >60% covered by an ignore region and recovered to 0.76f after painting.
+        // Even with a higher threshold (0.85f), h8 is >= 0.70f so it must NOT be counted uncertain.
+        val predHighRecovered = RecognitionPostProcessor.probsToTilePrediction(
+            probsFor(
+                overrides = mapOf(
+                    4 to (SquareContent.WHITE_KING to 0.96f),
+                    60 to (SquareContent.BLACK_KING to 0.96f),
+                    63 to (SquareContent.EMPTY to 0.76f)
+                ),
+                emptyProb = 0.96f
+            )
+        )
+        val cleanResult = RecognitionPostProcessor.buildRecognitionResult(
+            prediction = predHighRecovered,
+            corners = BoardCorners(10, 10, 390, 390),
+            frameWidth = 400,
+            frameHeight = 400,
+            contested = false,
+            confidenceThreshold = 0.85f,
+            unreliableVisualSquares = setOf(63)
+        )
+        assertTrue(cleanResult.uncertainSquares.isEmpty())
+        assertTrue(cleanResult.reliable)
+        assertFalse(RecognitionIssue.LOW_CONFIDENCE in cleanResult.validationIssues)
+
+        // If the unreliable painted square drops below 0.70f (e.g., 0.62f), it IS reported as uncertain.
+        val predLow = RecognitionPostProcessor.probsToTilePrediction(
+            probsFor(
+                overrides = mapOf(
+                    4 to (SquareContent.WHITE_KING to 0.96f),
+                    60 to (SquareContent.BLACK_KING to 0.96f),
+                    63 to (SquareContent.EMPTY to 0.62f)
+                ),
+                emptyProb = 0.96f
+            )
+        )
+        val uncertainResult = RecognitionPostProcessor.buildRecognitionResult(
+            prediction = predLow,
+            corners = BoardCorners(10, 10, 390, 390),
+            frameWidth = 400,
+            frameHeight = 400,
+            contested = false,
+            confidenceThreshold = 0.85f,
+            unreliableVisualSquares = setOf(63)
+        )
+        assertEquals(listOf(UncertainSquare("h8", 0.62f)), uncertainResult.uncertainSquares)
+        assertTrue(RecognitionIssue.LOW_CONFIDENCE in uncertainResult.validationIssues)
     }
 }

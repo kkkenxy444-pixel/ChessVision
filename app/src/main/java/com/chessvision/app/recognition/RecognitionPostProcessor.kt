@@ -14,6 +14,9 @@ import com.chessvision.app.core.SquareContent
 object RecognitionPostProcessor {
 
     const val CONFIDENCE_FLOOR = 0.7f
+    const val MAX_UNCERTAIN_SQUARES = 2
+    const val TOLERANT_MEAN_CONFIDENCE_FLOOR = 0.90f
+    const val UNRELIABLE_SQUARE_CONFIDENCE_FLOOR = 0.70f
     const val EMPTY_PLACEMENT = "8/8/8/8/8/8/8/8"
     const val MANUAL_EDIT_CONFIDENCE_SENTINEL = -1f
     private const val CLIP_MARGIN_PX = 4
@@ -116,6 +119,39 @@ object RecognitionPostProcessor {
     }
 
     /**
+     * Collects squares (in A1..H8 order) whose model confidence falls below [confidenceThreshold],
+     * skipping manually edited squares. Squares marked in [unreliableSquareIndices] (covered > 60%
+     * by an ignore region) are not counted as uncertain if they stay `>= UNRELIABLE_SQUARE_CONFIDENCE_FLOOR` (0.70).
+     */
+    fun computeUncertainSquares(
+        confidences: FloatArray,
+        manualOverrideMask: BooleanArray = BooleanArray(confidences.size) { false },
+        confidenceThreshold: Float = CONFIDENCE_FLOOR,
+        unreliableSquareIndices: Set<Int> = emptySet()
+    ): List<UncertainSquare> {
+        val uncertain = ArrayList<UncertainSquare>()
+        for (i in confidences.indices) {
+            if (i < manualOverrideMask.size && manualOverrideMask[i]) continue
+            val conf = confidences[i]
+            if (conf < 0f) continue
+            val isBelow = if (i in unreliableSquareIndices) {
+                conf < UNRELIABLE_SQUARE_CONFIDENCE_FLOOR
+            } else {
+                conf < confidenceThreshold
+            }
+            if (isBelow) {
+                uncertain.add(
+                    UncertainSquare(
+                        square = SquareContent.algebraicSquare(i),
+                        confidence = conf
+                    )
+                )
+            }
+        }
+        return uncertain
+    }
+
+    /**
      * Evaluates confidence, alignment stability, edge clipping, and chess legality invariants.
      */
     fun validatePrediction(
@@ -124,10 +160,12 @@ object RecognitionPostProcessor {
         minConfidence: Float,
         contested: Boolean,
         clipped: Boolean = false,
-        confidenceThreshold: Float = CONFIDENCE_FLOOR
+        confidenceThreshold: Float = CONFIDENCE_FLOOR,
+        hasUncertainSquares: Boolean? = null
     ): List<RecognitionIssue> {
         val issues = ArrayList<RecognitionIssue>()
-        if (minConfidence < confidenceThreshold) {
+        val isLowConf = hasUncertainSquares ?: (minConfidence < confidenceThreshold)
+        if (isLowConf) {
             issues.add(RecognitionIssue.LOW_CONFIDENCE)
         }
         if (contested) {
@@ -352,6 +390,13 @@ object RecognitionPostProcessor {
         unreliableSquareIndices: Set<Int> = emptySet()
     ): RecognitionResult {
         val (meanConf, minConf) = computeModelConfidenceStats(squareConfidences, manualOverrideMask)
+        val uncertainSquares = computeUncertainSquares(
+            confidences = squareConfidences,
+            manualOverrideMask = manualOverrideMask,
+            confidenceThreshold = confidenceThreshold,
+            unreliableSquareIndices = unreliableSquareIndices
+        )
+        val hasUncertain = uncertainSquares.isNotEmpty()
         val fen = FenComposer.composeFen(placement, sideToMove)
         val issues = validatePrediction(
             placement = placement,
@@ -359,9 +404,10 @@ object RecognitionPostProcessor {
             minConfidence = minConf,
             contested = contested,
             clipped = clipped,
-            confidenceThreshold = confidenceThreshold
+            confidenceThreshold = confidenceThreshold,
+            hasUncertainSquares = hasUncertain
         )
-        val reliable = minConf >= confidenceThreshold && !contested && !clipped
+        val reliable = !hasUncertain && !contested && !clipped
         val plausible = RecognitionIssue.EMPTY_BOARD !in issues &&
             RecognitionIssue.MISSING_OR_EXTRA_KING !in issues &&
             RecognitionIssue.PAWN_ON_BACK_RANK !in issues &&
@@ -383,7 +429,8 @@ object RecognitionPostProcessor {
             frameWidth = frameWidth,
             frameHeight = frameHeight,
             manualOverrideMask = manualOverrideMask,
-            unreliableSquareIndices = unreliableSquareIndices
+            unreliableSquareIndices = unreliableSquareIndices,
+            uncertainSquares = uncertainSquares
         )
     }
 }

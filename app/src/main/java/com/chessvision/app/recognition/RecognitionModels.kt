@@ -82,6 +82,14 @@ enum class RecognitionIssue {
 }
 
 /**
+ * A board square whose model confidence fell below the acceptance threshold.
+ */
+data class UncertainSquare(
+    val square: String,
+    val confidence: Float
+)
+
+/**
  * Raw 64-square prediction from the tile classifier before orientation and FEN composition.
  */
 data class TilePrediction(
@@ -139,7 +147,8 @@ data class RecognitionResult(
     val boardnessScore: Float? = null,
     val lockValidationFailed: Boolean = false,
     val colorFingerprint: BoardColorFingerprint? = null,
-    val unreliableSquareIndices: Set<Int> = emptySet()
+    val unreliableSquareIndices: Set<Int> = emptySet(),
+    val uncertainSquares: List<UncertainSquare> = emptyList()
 ) {
     val hasManualEdits: Boolean
         get() = manualOverrideMask.any { it }
@@ -166,7 +175,8 @@ data class RecognitionResult(
             boardnessScore == other.boardnessScore &&
             lockValidationFailed == other.lockValidationFailed &&
             colorFingerprint == other.colorFingerprint &&
-            unreliableSquareIndices == other.unreliableSquareIndices
+            unreliableSquareIndices == other.unreliableSquareIndices &&
+            uncertainSquares == other.uncertainSquares
     }
 
     override fun hashCode(): Int {
@@ -190,6 +200,7 @@ data class RecognitionResult(
         result = 31 * result + lockValidationFailed.hashCode()
         result = 31 * result + (colorFingerprint?.hashCode() ?: 0)
         result = 31 * result + unreliableSquareIndices.hashCode()
+        result = 31 * result + uncertainSquares.hashCode()
         return result
     }
 }

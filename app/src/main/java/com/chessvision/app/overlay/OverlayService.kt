@@ -431,6 +431,9 @@ class OverlayService : Service() {
 
             if (lockWarningToast != null) {
                 showShortToast(lockWarningToast)
+            } else if (settings.saveDebugFrames) {
+                OverlayAnalysisValidator.formatUncertainSquaresDebugToast(validRec.uncertainSquares)
+                    ?.let { showShortToast(it) }
             }
 
             lastDetectedOrientation = validRec.orientation
@@ -626,7 +629,10 @@ class OverlayService : Service() {
                     val recognition = rawRecognition?.let {
                         OverlayTurnResolver.applyTurn(it, settings.turnMode)
                     }
-                    val outcome = OverlayAnalysisValidator.validate(recognition)
+                    val outcome = OverlayAnalysisValidator.validate(
+                        recognition = recognition,
+                        confidenceThreshold = settings.confidenceThreshold
+                    )
                     timing.addOnnxMs(
                         durationMs = SystemClock.elapsedRealtime() - onnxStartMs,
                         mutexWaitDurationMs = mutexWaitMs
