@@ -59,7 +59,8 @@ data class AppSettings(
     val orientationMode: OrientationMode = OrientationMode.AUTO,
     val cpuUsageMode: CpuUsageMode = CpuUsageMode.BALANCED,
     val turnMode: TurnMode = TurnMode.AUTO,
-    val saveDebugFrames: Boolean = false
+    val saveDebugFrames: Boolean = false,
+    val boardLock: BoardLock? = null
 ) {
     val effectiveIntervalMs: Long
         get() = maxOf(recognitionIntervalMs, cpuUsageMode.minIntervalMs)
@@ -122,6 +123,7 @@ class AppSettingsRepository(context: Context) {
         val cpuName = prefs.getString(KEY_CPU_USAGE_MODE, CpuUsageMode.BALANCED.name)
         val turnName = prefs.getString(KEY_TURN_MODE, TurnMode.AUTO.name)
         val saveDebug = prefs.getBoolean(KEY_SAVE_DEBUG_FRAMES, false)
+        val boardLock = BoardLock.deserialize(prefs.getString(KEY_BOARD_LOCK, null))
 
         return sanitize(
             AppSettings(
@@ -136,13 +138,14 @@ class AppSettingsRepository(context: Context) {
                     ?: CpuUsageMode.BALANCED,
                 turnMode = TurnMode.entries.firstOrNull { it.name == turnName }
                     ?: TurnMode.AUTO,
-                saveDebugFrames = saveDebug
+                saveDebugFrames = saveDebug,
+                boardLock = boardLock
             )
         )
     }
 
     private fun saveToPrefs(value: AppSettings) {
-        prefs.edit()
+        val editor = prefs.edit()
             .putLong(KEY_INTERVAL_MS, value.recognitionIntervalMs)
             .putFloat(KEY_CONFIDENCE_THRESHOLD, value.confidenceThreshold)
             .putInt(KEY_ENGINE_DEPTH, value.engineDepth)
@@ -152,7 +155,13 @@ class AppSettingsRepository(context: Context) {
             .putString(KEY_CPU_USAGE_MODE, value.cpuUsageMode.name)
             .putString(KEY_TURN_MODE, value.turnMode.name)
             .putBoolean(KEY_SAVE_DEBUG_FRAMES, value.saveDebugFrames)
-            .apply()
+        val serializedLock = value.boardLock?.takeIf { it.isValid() }?.serialize()
+        if (serializedLock != null) {
+            editor.putString(KEY_BOARD_LOCK, serializedLock)
+        } else {
+            editor.remove(KEY_BOARD_LOCK)
+        }
+        editor.apply()
     }
 
     private fun sanitize(raw: AppSettings): AppSettings {
@@ -176,7 +185,8 @@ class AppSettingsRepository(context: Context) {
             engineThreads = raw.engineThreads.coerceIn(
                 AppSettings.MIN_ENGINE_THREADS,
                 AppSettings.MAX_ENGINE_THREADS
-            )
+            ),
+            boardLock = raw.boardLock?.takeIf { it.isValid() }
         )
     }
 
@@ -191,5 +201,6 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_CPU_USAGE_MODE = "cpu_usage_mode"
         private const val KEY_TURN_MODE = "turn_mode"
         private const val KEY_SAVE_DEBUG_FRAMES = "save_debug_frames"
+        private const val KEY_BOARD_LOCK = "board_lock"
     }
 }
