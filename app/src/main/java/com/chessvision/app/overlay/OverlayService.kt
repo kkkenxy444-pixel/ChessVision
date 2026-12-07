@@ -27,15 +27,20 @@ import com.chessvision.app.MainActivity
 import com.chessvision.app.R
 import com.chessvision.app.capture.CapturePermissionState
 import com.chessvision.app.capture.CaptureState
+import com.chessvision.app.capture.DisplayMetricsCompat
 import com.chessvision.app.core.AppSettings
 import com.chessvision.app.core.AppSettingsRepository
+import com.chessvision.app.core.BoardLock
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.core.FenPosition
 import com.chessvision.app.core.OrientationMode
 import com.chessvision.app.core.TurnMode
+import com.chessvision.app.core.lockMode
 import com.chessvision.app.engine.ChessEngine
 import com.chessvision.app.engine.EngineStatus
 import com.chessvision.app.engine.MoveCandidate
+import com.chessvision.app.recognition.BitmapConverter
+import com.chessvision.app.recognition.BoardDetector
 import com.chessvision.app.recognition.RecognitionDiagnostics
 import com.chessvision.app.recognition.RecognitionResult
 import com.chessvision.app.runtime.ChessVisionRuntime
@@ -73,6 +78,7 @@ class OverlayService : Service() {
     private var runtimeAcquired = false
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var analysisJob: Job? = null
+    private var calibrationSaveJob: Job? = null
     private var prewarmJob: Job? = null
     private var settingsObserverJob: Job? = null
 
@@ -82,6 +88,7 @@ class OverlayService : Service() {
 
     private var menuBackdropView: View? = null
     private var quickMenuView: OverlayQuickMenuView? = null
+    private var calibrationView: BoardCalibrationOverlayView? = null
 
     private var dragOriginX: Int = 0
     private var dragOriginY: Int = 0
@@ -180,12 +187,14 @@ class OverlayService : Service() {
         super.onConfigurationChanged(newConfig)
         reclampBubbleToScreen()
         dismissQuickMenu()
+        dismissCalibrationOverlay(restoreBubble = true)
     }
 
     override fun onDestroy() {
         activeAnalysisRunId++
         prewarmJob?.cancel()
         analysisJob?.cancel()
+        calibrationSaveJob?.cancel()
         settingsObserverJob?.cancel()
         serviceScope.cancel()
         unregisterDisplayListener()
@@ -303,6 +312,7 @@ class OverlayService : Service() {
 
     private fun onBubbleTapped() {
         dismissQuickMenu()
+        dismissCalibrationOverlay(restoreBubble = true)
 
         val capture = runtime.captureController
         when (capture.state()) {
@@ -329,6 +339,7 @@ class OverlayService : Service() {
     }
 
     private suspend fun performTapAnalysis(runId: Long) {
+        dismissCalibrationOverlay(restoreBubble = false)
         currentOverlayData = null
         arrowsView?.clear()
         arrowsView?.visibility = View.INVISIBLE
@@ -713,6 +724,14 @@ class OverlayService : Service() {
                 selectTurnMode(mode)
                 dismissQuickMenu()
             },
+            onCalibrateBoard = {
+                dismissQuickMenu()
+                openCalibrationOverlay()
+            },
+            onClearBoardLock = {
+                clearBoardLock()
+                dismissQuickMenu()
+            },
             onClearArrows = {
                 clearArrows()
                 dismissQuickMenu()
@@ -727,7 +746,8 @@ class OverlayService : Service() {
             orientationMode = currentSettings.orientationMode,
             effectiveOrientation = resolveEffectiveOrientation(),
             turnMode = currentSettings.turnMode,
-            arrowsVisible = arrowsView?.visibility == View.VISIBLE
+            arrowsVisible = arrowsView?.visibility == View.VISIBLE,
+            boardLockMode = currentSettings.boardLock.lockMode()
         )
 
         val spec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
@@ -828,6 +848,204 @@ class OverlayService : Service() {
         syncUiState()
     }
 
+    private fun openCalibrationOverlay() {
+        if (calibrationView != null) return
+        activeAnalysisRunId++
+        analysisJob?.cancel()
+        dismissQuickMenu()
+        clearArrows()
+
+        val (screenW, screenH) = currentScreenSize()
+        val existingLock = settingsRepository.settings.value.boardLock
+        val initialBox = existingLock?.let { lock ->
+            val sameOrientation = (lock.frameWidth >= lock.frameHeight) == (screenW >= screenH)
+            if (sameOrientation) {
+                lock.toPixelCorners(lock.frameWidth, lock.frameHeight)?.let { corners ->
+                    BoardCoordinateMapper.frameCornersToScreenRect(
+                        corners = corners,
+                        frameWidth = lock.frameWidth,
+                        frameHeight = lock.frameHeight,
+                        screenWidth = screenW,
+                        screenHeight = screenH
+                    )
+                }
+            } else {
+                null
+            }
+        }
+
+        val calView = BoardCalibrationOverlayView(
+            context = this,
+            initialBox = initialBox,
+            onSave = { rect, windowOffsetX, windowOffsetY ->
+                onCalibrationSaveRequested(rect, windowOffsetX, windowOffsetY)
+            },
+            onCancel = {
+                dismissCalibrationOverlay(restoreBubble = true)
+            }
+        )
+
+        val calLp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fitInsetsTypes = 0
+            }
+        }
+
+        bubbleView?.visibility = View.INVISIBLE
+        try {
+            windowManager.addView(calView, calLp)
+            calibrationView = calView
+        } catch (t: Throwable) {
+            runCatching { windowManager.removeViewImmediate(calView) }
+            calibrationView = null
+            bubbleView?.visibility = View.VISIBLE
+            showShortToast(t.message ?: "Gagal membuka kalibrasi area papan.")
+        }
+    }
+
+    private fun dismissCalibrationOverlay(restoreBubble: Boolean = false) {
+        calibrationView?.let { view ->
+            runCatching { windowManager.removeViewImmediate(view) }
+        }
+        calibrationView = null
+        if (restoreBubble) {
+            bubbleView?.visibility = View.VISIBLE
+            syncUiState()
+        }
+    }
+
+    private fun onCalibrationSaveRequested(
+        rect: ScreenRect,
+        windowOffsetX: Int,
+        windowOffsetY: Int
+    ) {
+        // Close calibration window strictly before any frame capture.
+        dismissCalibrationOverlay(restoreBubble = false)
+
+        val previousSave = calibrationSaveJob
+        calibrationSaveJob = serviceScope.launch {
+            previousSave?.cancelAndJoin()
+            saveManualCalibration(rect, windowOffsetX, windowOffsetY)
+        }
+    }
+
+    private suspend fun saveManualCalibration(
+        rect: ScreenRect,
+        windowOffsetX: Int,
+        windowOffsetY: Int
+    ) {
+        try {
+            val (screenW, screenH) = currentScreenSize()
+            val capture = runtime.captureController
+            var savedLock: BoardLock? = null
+
+            if (capture.state() == CaptureState.ACTIVE) {
+                savedLock = OverlayCaptureVisibilityHelper.withOverlaysHiddenForCapture(visibilityTarget) {
+                    capture.prepareFreshFrame(discardCached = true)
+                    awaitDisplayFrames(FRAMES_BEFORE_CAPTURE)
+                    delay(CAPTURE_SETTLE_MS)
+
+                    var frame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
+                    if (frame == null) {
+                        withTimeoutOrNull(FRESH_FRAME_WAIT_MS) {
+                            capture.frameNotifications.first()
+                        }
+                        frame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
+                    }
+                    if (frame != null) {
+                        frame.consume { bitmap ->
+                            withContext(Dispatchers.Default) {
+                                val gray = BitmapConverter.toGrayImage(bitmap)
+                                val rawCorners = BoardCoordinateMapper.screenRectToFrameCorners(
+                                    rect = rect,
+                                    screenWidth = screenW,
+                                    screenHeight = screenH,
+                                    frameWidth = gray.width,
+                                    frameHeight = gray.height,
+                                    windowOffsetX = windowOffsetX,
+                                    windowOffsetY = windowOffsetY
+                                ) ?: return@withContext null
+                                val maxShift = BoardDetector.lockedSnapMaxShiftPx(rawCorners)
+                                val snapped = BoardDetector.snapCorners(
+                                    img = gray,
+                                    box = rawCorners,
+                                    maxShiftPx = maxShift
+                                )
+                                val fingerprint = BoardDetector.extractColorFingerprint(gray, snapped)
+                                BoardLock.fromPixelCorners(
+                                    corners = snapped,
+                                    frameWidth = gray.width,
+                                    frameHeight = gray.height,
+                                    isManual = true,
+                                    colorFingerprint = fingerprint
+                                )
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                }
+            }
+
+            if (savedLock == null) {
+                val metrics = DisplayMetricsCompat.currentCaptureMetrics(this)
+                val fallbackCorners = BoardCoordinateMapper.screenRectToFrameCorners(
+                    rect = rect,
+                    screenWidth = screenW,
+                    screenHeight = screenH,
+                    frameWidth = metrics.width,
+                    frameHeight = metrics.height,
+                    windowOffsetX = windowOffsetX,
+                    windowOffsetY = windowOffsetY
+                )
+                savedLock = fallbackCorners?.let {
+                    BoardLock.fromPixelCorners(
+                        corners = it,
+                        frameWidth = metrics.width,
+                        frameHeight = metrics.height,
+                        isManual = true,
+                        colorFingerprint = null
+                    )
+                }
+            }
+
+            if (savedLock != null) {
+                boardLockTracker.reset()
+                settingsRepository.update { it.copy(boardLock = savedLock) }
+                clearArrows()
+                showShortToast("Area papan dikunci.")
+            } else {
+                showShortToast("Gagal menyimpan area papan.")
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            showShortToast(t.message ?: "Gagal menyimpan area papan.")
+        } finally {
+            bubbleView?.visibility = View.VISIBLE
+            syncUiState()
+        }
+    }
+
+    private fun clearBoardLock() {
+        boardLockTracker.reset()
+        settingsRepository.update { it.copy(boardLock = null) }
+        clearArrows()
+        showShortToast("Kunci papan dilepas.")
+    }
+
     private fun resolveEffectiveOrientation(): BoardOrientation {
         return when (settingsRepository.settings.value.orientationMode) {
             OrientationMode.AUTO -> lastDetectedOrientation
@@ -848,17 +1066,20 @@ class OverlayService : Service() {
             TurnMode.BLACK -> FenPosition.Side.BLACK
         }
         val arrowsShown = arrowsView?.visibility == View.VISIBLE && currentOverlayData != null
+        val lockMode = currentSettings.boardLock.lockMode()
         bubbleView?.updateState(
             analyzing = isAnalyzing,
             arrowsVisible = arrowsShown,
             turn = effectiveSide,
-            mode = currentSettings.turnMode
+            mode = currentSettings.turnMode,
+            lockMode = lockMode
         )
         quickMenuView?.updateState(
             orientationMode = currentSettings.orientationMode,
             effectiveOrientation = resolveEffectiveOrientation(),
             turnMode = currentSettings.turnMode,
-            arrowsVisible = arrowsShown
+            arrowsVisible = arrowsShown,
+            boardLockMode = lockMode
         )
     }
 
@@ -903,6 +1124,7 @@ class OverlayService : Service() {
             override fun onDisplayChanged(displayId: Int) {
                 reclampBubbleToScreen()
                 dismissQuickMenu()
+                dismissCalibrationOverlay(restoreBubble = true)
             }
         }
         dm.registerDisplayListener(listener, null)
@@ -918,6 +1140,7 @@ class OverlayService : Service() {
     }
 
     private fun detachAllOverlayWindows() {
+        dismissCalibrationOverlay(restoreBubble = false)
         dismissQuickMenu()
         bubbleView?.let { view ->
             runCatching { windowManager.removeViewImmediate(view) }
@@ -958,6 +1181,7 @@ class OverlayService : Service() {
         activeAnalysisRunId++
         prewarmJob?.cancel()
         analysisJob?.cancel()
+        calibrationSaveJob?.cancel()
         detachAllOverlayWindows()
         _isRunning.value = false
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)

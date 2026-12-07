@@ -9,6 +9,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.chessvision.app.core.BoardLockMode
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.core.OrientationMode
 import com.chessvision.app.core.TurnMode
@@ -22,6 +23,8 @@ class OverlayQuickMenuView(
     context: Context,
     private val onFlipOrientation: () -> Unit,
     private val onSelectTurnMode: (TurnMode) -> Unit,
+    private val onCalibrateBoard: () -> Unit = {},
+    private val onClearBoardLock: () -> Unit = {},
     private val onClearArrows: () -> Unit,
     private val onCloseOverlay: () -> Unit
 ) : LinearLayout(context) {
@@ -29,6 +32,10 @@ class OverlayQuickMenuView(
     private val density = resources.displayMetrics.density
     private val orientationButton: TextView
     private val turnButtons: Map<TurnMode, TextView>
+    private val calibrateBoardButton: TextView
+    private val clearBoardLockDivider: View
+    private val clearBoardLockButton: TextView
+    private val clearArrowsDivider: View
     private val clearArrowsButton: TextView
 
     init {
@@ -87,6 +94,10 @@ class OverlayQuickMenuView(
         }
         turnButtons = createdTurnButtons
 
+        calibrateBoardButton = createMenuItem("Atur area papan") { onCalibrateBoard() }
+        clearBoardLockDivider = createDivider()
+        clearBoardLockButton = createMenuItem("Lepas kunci") { onClearBoardLock() }
+        clearArrowsDivider = createDivider()
         clearArrowsButton = createMenuItem("Hapus Panah") { onClearArrows() }
         val closeButton = createMenuItem("Tutup Overlay", Color.rgb(248, 113, 113)) {
             onCloseOverlay()
@@ -97,6 +108,10 @@ class OverlayQuickMenuView(
         addView(turnLabelView)
         addView(turnRow)
         addView(createDivider())
+        addView(calibrateBoardButton)
+        addView(clearBoardLockDivider)
+        addView(clearBoardLockButton)
+        addView(clearArrowsDivider)
         addView(clearArrowsButton)
         addView(createDivider())
         addView(closeButton)
@@ -106,7 +121,8 @@ class OverlayQuickMenuView(
         orientationMode: OrientationMode,
         effectiveOrientation: BoardOrientation,
         turnMode: TurnMode,
-        arrowsVisible: Boolean
+        arrowsVisible: Boolean,
+        boardLockMode: BoardLockMode = BoardLockMode.NONE
     ) {
         val orientLabel = when (orientationMode) {
             OrientationMode.AUTO -> if (effectiveOrientation == BoardOrientation.WHITE_BOTTOM) {
@@ -137,7 +153,12 @@ class OverlayQuickMenuView(
             chip.setTypeface(Typeface.DEFAULT, if (selected) Typeface.BOLD else Typeface.NORMAL)
         }
 
+        val hasLock = boardLockMode != BoardLockMode.NONE
+        clearBoardLockButton.visibility = if (hasLock) View.VISIBLE else View.GONE
+        clearBoardLockDivider.visibility = if (hasLock) View.VISIBLE else View.GONE
+
         clearArrowsButton.visibility = if (arrowsVisible) View.VISIBLE else View.GONE
+        clearArrowsDivider.visibility = if (arrowsVisible) View.VISIBLE else View.GONE
     }
 
     private fun createMenuItem(

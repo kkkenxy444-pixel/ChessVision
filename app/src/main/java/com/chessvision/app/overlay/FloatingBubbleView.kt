@@ -12,6 +12,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import com.chessvision.app.core.BoardLockMode
 import com.chessvision.app.core.FenPosition
 import com.chessvision.app.core.TurnMode
 import kotlin.math.hypot
@@ -42,6 +43,7 @@ class FloatingBubbleView(
     private var hasArrowsVisible: Boolean = false
     private var sideToMove: FenPosition.Side = FenPosition.Side.WHITE
     private var turnMode: TurnMode = TurnMode.AUTO
+    private var boardLockMode: BoardLockMode = BoardLockMode.NONE
 
     private var downRawX = 0f
     private var downRawY = 0f
@@ -108,6 +110,31 @@ class FloatingBubbleView(
 
     private val labelRect = RectF()
 
+    private val lockBadgeFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    private val lockBadgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.2f * density
+        color = Color.rgb(15, 23, 42)
+    }
+
+    private val lockIconFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.WHITE
+    }
+
+    private val lockIconStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.15f * density
+        strokeCap = Paint.Cap.ROUND
+        color = Color.WHITE
+    }
+
+    private val lockShackleRect = RectF()
+    private val lockBodyRect = RectF()
+
     init {
         contentDescription = "ChessVision floating analyzer"
         isClickable = true
@@ -118,12 +145,14 @@ class FloatingBubbleView(
         analyzing: Boolean,
         arrowsVisible: Boolean,
         turn: FenPosition.Side,
-        mode: TurnMode
+        mode: TurnMode,
+        lockMode: BoardLockMode = BoardLockMode.NONE
     ) {
         isAnalyzing = analyzing
         hasArrowsVisible = arrowsVisible
         sideToMove = turn
         turnMode = mode
+        boardLockMode = lockMode
         ringPaint.color = when {
             isAnalyzing -> COLOR_ANALYZING_AMBER
             hasArrowsVisible -> COLOR_ACTIVE_BLUE
@@ -163,6 +192,39 @@ class FloatingBubbleView(
         }
         canvas.drawCircle(dotCx, dotCy, dotRadius, turnFillPaint)
         canvas.drawCircle(dotCx, dotCy, dotRadius, turnBorderPaint)
+
+        // Small lock indicator badge on top-left rim when board lock is active.
+        if (boardLockMode != BoardLockMode.NONE) {
+            val lockR = 5.5f * density
+            val lockCx = cx - radius * 0.68f
+            val lockCy = cy - radius * 0.68f
+            lockBadgeFillPaint.color = if (boardLockMode == BoardLockMode.MANUAL) {
+                COLOR_LOCK_MANUAL_SKY
+            } else {
+                COLOR_LOCK_AUTO_EMERALD
+            }
+            canvas.drawCircle(lockCx, lockCy, lockR, lockBadgeFillPaint)
+            canvas.drawCircle(lockCx, lockCy, lockR, lockBadgeBorderPaint)
+
+            val shackleHalfW = 1.8f * density
+            val shackleTop = lockCy - 3.0f * density
+            val bodyTop = lockCy - 0.5f * density
+            lockShackleRect.set(
+                lockCx - shackleHalfW,
+                shackleTop,
+                lockCx + shackleHalfW,
+                bodyTop + 1.8f * density
+            )
+            canvas.drawArc(lockShackleRect, 180f, 180f, false, lockIconStrokePaint)
+
+            lockBodyRect.set(
+                lockCx - 2.6f * density,
+                bodyTop,
+                lockCx + 2.6f * density,
+                lockCy + 3.0f * density
+            )
+            canvas.drawRoundRect(lockBodyRect, 0.9f * density, 0.9f * density, lockIconFillPaint)
+        }
 
         // Compact bottom label displaying active turn / mode.
         val pillText = when (turnMode) {
@@ -244,5 +306,7 @@ class FloatingBubbleView(
         private val COLOR_READY_GREEN = Color.rgb(74, 222, 128)
         private val COLOR_ACTIVE_BLUE = Color.rgb(59, 130, 246)
         private val COLOR_ANALYZING_AMBER = Color.rgb(245, 158, 11)
+        private val COLOR_LOCK_MANUAL_SKY = Color.rgb(14, 165, 233)
+        private val COLOR_LOCK_AUTO_EMERALD = Color.rgb(16, 185, 129)
     }
 }
