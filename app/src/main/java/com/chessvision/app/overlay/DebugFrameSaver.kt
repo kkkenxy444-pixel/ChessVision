@@ -7,8 +7,12 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
 import com.chessvision.app.core.AppSettings
+import com.chessvision.app.core.BoardLockMode
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.core.SquareContent
+import com.chessvision.app.core.lockMode
+import com.chessvision.app.recognition.RecognitionDiagnostics
+import com.chessvision.app.recognition.RecognitionPath
 import com.chessvision.app.recognition.RecognitionResult
 import java.io.File
 import java.io.FileOutputStream
@@ -30,7 +34,8 @@ object DebugFrameSaver {
         bitmap: Bitmap,
         recognition: RecognitionResult?,
         rejectionMessage: String,
-        settings: AppSettings
+        settings: AppSettings,
+        diagnostics: RecognitionDiagnostics? = null
     ): File? {
         if (bitmap.isRecycled) return null
         val debugDir = context.getExternalFilesDir(DEBUG_DIR_NAME) ?: return null
@@ -65,7 +70,8 @@ object DebugFrameSaver {
                     settings = settings,
                     bitmapWidth = bitmap.width,
                     bitmapHeight = bitmap.height,
-                    timestamp = stamp
+                    timestamp = stamp,
+                    diagnostics = diagnostics
                 )
             )
 
@@ -182,7 +188,8 @@ object DebugFrameSaver {
         settings: AppSettings,
         bitmapWidth: Int,
         bitmapHeight: Int,
-        timestamp: String = ""
+        timestamp: String = "",
+        diagnostics: RecognitionDiagnostics? = null
     ): String {
         val sb = StringBuilder()
         if (timestamp.isNotBlank()) {
@@ -193,6 +200,25 @@ object DebugFrameSaver {
         sb.appendLine("ConfidenceThreshold: ${String.format(Locale.US, "%.2f", settings.confidenceThreshold)}")
         sb.appendLine("OrientationMode: ${settings.orientationMode}")
         sb.appendLine("TurnMode: ${settings.turnMode}")
+
+        val lockStatus = diagnostics?.lockMode?.takeIf { it != BoardLockMode.NONE }
+            ?: settings.boardLock.lockMode()
+        val recognitionPath = diagnostics?.path
+            ?: recognition?.recognitionPath
+            ?: RecognitionPath.FULL_PIPELINE
+        val fastPathUsed = recognitionPath == RecognitionPath.LOCKED_FAST_PATH
+        val fallbackUsed = recognitionPath == RecognitionPath.LOCKED_FALLBACK
+        val boardness = diagnostics?.boardness ?: recognition?.boardnessScore
+        val lockedAreaBoardness = diagnostics?.lockedAreaBoardness
+
+        sb.appendLine("LockStatus: ${lockStatus.label}")
+        sb.appendLine("RecognitionPath: ${recognitionPath.label} (fastPath=$fastPathUsed, fallback=$fallbackUsed)")
+        sb.appendLine(
+            "Boardness: ${boardness?.let { String.format(Locale.US, "%.4f", it) } ?: "<none>"}"
+        )
+        if (lockedAreaBoardness != null && recognitionPath == RecognitionPath.LOCKED_FALLBACK) {
+            sb.appendLine("LockedAreaBoardness: ${String.format(Locale.US, "%.4f", lockedAreaBoardness)}")
+        }
 
         if (recognition == null) {
             sb.appendLine("FEN: <none>")

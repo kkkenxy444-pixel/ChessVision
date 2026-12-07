@@ -601,7 +601,8 @@ class OverlayService : Service() {
                                 bitmap = bitmap,
                                 recognition = recognition,
                                 rejectionMessage = outcome.message,
-                                settings = settings
+                                settings = settings,
+                                diagnostics = recognitionOutcome.diagnostics
                             )
                         }
                     }
