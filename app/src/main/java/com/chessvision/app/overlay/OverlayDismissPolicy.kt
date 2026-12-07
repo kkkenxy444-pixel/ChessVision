@@ -27,6 +27,7 @@ object OverlayDismissPolicy {
 
     const val LOG_TAG = "ChessVisionOverlay"
     const val DEFAULT_DISPLAY_ID = 0 // Matches android.view.Display.DEFAULT_DISPLAY
+    const val BACK_KEY_GRACE_WINDOW_MS = 500L
 
     const val REASON_SAVE = "save"
     const val REASON_CANCEL_BUTTON = "cancel_button"
@@ -93,5 +94,32 @@ object OverlayDismissPolicy {
             previous.screenWidthDp != current.screenWidthDp ||
             previous.screenHeightDp != current.screenHeightDp ||
             previous.densityDpi != current.densityDpi
+    }
+
+    /**
+     * Ignores Back key presses arriving during the first [graceWindowMs] (500 ms) after the
+     * calibration window is attached so lingering input cannot immediately dismiss it.
+     */
+    fun shouldRecordBackKeyDown(
+        attachedAtMs: Long,
+        nowMs: Long,
+        graceWindowMs: Long = BACK_KEY_GRACE_WINDOW_MS
+    ): Boolean {
+        return nowMs - attachedAtMs >= graceWindowMs
+    }
+
+    /**
+     * Processes a Back `ACTION_UP` only when preceded by an `ACTION_DOWN` received on this window
+     * after the initial [graceWindowMs] (500 ms) grace window and not canceled.
+     */
+    fun shouldDismissOnBackKeyUp(
+        attachedAtMs: Long,
+        nowMs: Long,
+        sawBackDownOnWindow: Boolean,
+        isCanceled: Boolean = false,
+        graceWindowMs: Long = BACK_KEY_GRACE_WINDOW_MS
+    ): Boolean {
+        if (isCanceled || !sawBackDownOnWindow) return false
+        return nowMs - attachedAtMs >= graceWindowMs
     }
 }

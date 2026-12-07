@@ -7,6 +7,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -33,6 +34,8 @@ class BoardCalibrationOverlayView(
 
     private val density = resources.displayMetrics.density
     private val canvasView: CalibrationCanvasView
+    private var attachedAtMs: Long = SystemClock.elapsedRealtime()
+    private var sawBackDownOnWindow: Boolean = false
 
     init {
         isFocusableInTouchMode = true
@@ -132,13 +135,37 @@ class BoardCalibrationOverlayView(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        attachedAtMs = SystemClock.elapsedRealtime()
+        sawBackDownOnWindow = false
         requestFocus()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-            onCancel(OverlayDismissPolicy.REASON_BACK_KEY)
-            return true
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+            val nowMs = SystemClock.elapsedRealtime()
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> {
+                    if (event.repeatCount == 0 &&
+                        OverlayDismissPolicy.shouldRecordBackKeyDown(attachedAtMs, nowMs)
+                    ) {
+                        sawBackDownOnWindow = true
+                    }
+                    return true
+                }
+                KeyEvent.ACTION_UP -> {
+                    val shouldDismiss = OverlayDismissPolicy.shouldDismissOnBackKeyUp(
+                        attachedAtMs = attachedAtMs,
+                        nowMs = nowMs,
+                        sawBackDownOnWindow = sawBackDownOnWindow,
+                        isCanceled = event.isCanceled
+                    )
+                    sawBackDownOnWindow = false
+                    if (shouldDismiss) {
+                        onCancel(OverlayDismissPolicy.REASON_BACK_KEY)
+                    }
+                    return true
+                }
+            }
         }
         return super.dispatchKeyEvent(event)
     }

@@ -111,4 +111,49 @@ class OverlayDismissPolicyTest {
         assertTrue(OverlayDismissPolicy.shouldDismissOnConfigChanged(base, base.copy(screenHeightDp = 360)))
         assertTrue(OverlayDismissPolicy.shouldDismissOnConfigChanged(base, base.copy(densityDpi = 400)))
     }
+
+    @Test
+    fun `back key guard ignores events within 500ms grace window and requires prior ACTION_DOWN`() {
+        val attachedAt = 10_000L
+
+        // Within first 500 ms -> ignore both DOWN and UP
+        assertFalse(OverlayDismissPolicy.shouldRecordBackKeyDown(attachedAt, attachedAt + 100L))
+        assertFalse(OverlayDismissPolicy.shouldRecordBackKeyDown(attachedAt, attachedAt + 499L))
+        assertFalse(
+            OverlayDismissPolicy.shouldDismissOnBackKeyUp(
+                attachedAtMs = attachedAt,
+                nowMs = attachedAt + 499L,
+                sawBackDownOnWindow = true
+            )
+        )
+
+        // Stray ACTION_UP after 500 ms without prior ACTION_DOWN on this window -> ignore
+        assertFalse(
+            OverlayDismissPolicy.shouldDismissOnBackKeyUp(
+                attachedAtMs = attachedAt,
+                nowMs = attachedAt + 800L,
+                sawBackDownOnWindow = false
+            )
+        )
+
+        // Canceled ACTION_UP -> ignore
+        assertFalse(
+            OverlayDismissPolicy.shouldDismissOnBackKeyUp(
+                attachedAtMs = attachedAt,
+                nowMs = attachedAt + 800L,
+                sawBackDownOnWindow = true,
+                isCanceled = true
+            )
+        )
+
+        // Valid DOWN + UP after 500 ms -> dismiss
+        assertTrue(OverlayDismissPolicy.shouldRecordBackKeyDown(attachedAt, attachedAt + 500L))
+        assertTrue(
+            OverlayDismissPolicy.shouldDismissOnBackKeyUp(
+                attachedAtMs = attachedAt,
+                nowMs = attachedAt + 550L,
+                sawBackDownOnWindow = true
+            )
+        )
+    }
 }
