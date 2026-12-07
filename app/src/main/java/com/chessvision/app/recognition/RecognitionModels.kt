@@ -1,8 +1,57 @@
 package com.chessvision.app.recognition
 
+import com.chessvision.app.core.BoardColorFingerprint
+import com.chessvision.app.core.BoardLockMode
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.core.FenPosition
 import com.chessvision.app.core.SquareContent
+
+/**
+ * Execution path taken by [ChessBoardRecognizer] for a given frame.
+ */
+enum class RecognitionPath(val label: String) {
+    FULL_PIPELINE("full"),
+    LOCKED_FAST_PATH("fast"),
+    LOCKED_FALLBACK("fallback")
+}
+
+/**
+ * Summary of ONNX-confidence-guided local bounding-box refinement.
+ */
+data class BoxRefinementReport(
+    val used: Boolean = false,
+    val offsetX: Int = 0,
+    val offsetY: Int = 0,
+    val sizeDelta: Int = 0,
+    val meanBefore: Float = 0f,
+    val meanAfter: Float = 0f,
+    val candidatesEvaluated: Int = 0,
+    val durationMs: Long = 0L,
+    val timedOut: Boolean = false
+)
+
+/**
+ * Diagnostic metadata emitted alongside every recognition attempt, including when no board is found.
+ */
+data class RecognitionDiagnostics(
+    val path: RecognitionPath = RecognitionPath.FULL_PIPELINE,
+    val boardness: Float? = null,
+    val lockValidationFailed: Boolean = false,
+    val manualLockFallbackTriggered: Boolean = false,
+    val lockedAreaBoardness: Float? = null,
+    val lockMode: BoardLockMode = BoardLockMode.NONE,
+    val frameWidth: Int = 0,
+    val frameHeight: Int = 0,
+    val refinement: BoxRefinementReport = BoxRefinementReport()
+)
+
+/**
+ * Combined recognition result and diagnostic metadata.
+ */
+data class RecognitionOutcome(
+    val result: RecognitionResult?,
+    val diagnostics: RecognitionDiagnostics
+)
 
 /**
  * Axis-aligned bounding box of a detected chessboard in grayscale image coordinates.
@@ -47,6 +96,14 @@ enum class RecognitionIssue {
     PAWN_ON_BACK_RANK,
     EXCESSIVE_PIECES
 }
+
+/**
+ * A board square whose model confidence fell below the acceptance threshold.
+ */
+data class UncertainSquare(
+    val square: String,
+    val confidence: Float
+)
 
 /**
  * Raw 64-square prediction from the tile classifier before orientation and FEN composition.
@@ -101,7 +158,13 @@ data class RecognitionResult(
     val corners: BoardCorners,
     val frameWidth: Int,
     val frameHeight: Int,
-    val manualOverrideMask: BooleanArray = BooleanArray(SquareContent.BOARD_SQUARES) { false }
+    val manualOverrideMask: BooleanArray = BooleanArray(SquareContent.BOARD_SQUARES) { false },
+    val recognitionPath: RecognitionPath = RecognitionPath.FULL_PIPELINE,
+    val boardnessScore: Float? = null,
+    val lockValidationFailed: Boolean = false,
+    val colorFingerprint: BoardColorFingerprint? = null,
+    val unreliableSquareIndices: Set<Int> = emptySet(),
+    val uncertainSquares: List<UncertainSquare> = emptyList()
 ) {
     val hasManualEdits: Boolean
         get() = manualOverrideMask.any { it }
@@ -123,7 +186,13 @@ data class RecognitionResult(
             corners == other.corners &&
             frameWidth == other.frameWidth &&
             frameHeight == other.frameHeight &&
-            manualOverrideMask.contentEquals(other.manualOverrideMask)
+            manualOverrideMask.contentEquals(other.manualOverrideMask) &&
+            recognitionPath == other.recognitionPath &&
+            boardnessScore == other.boardnessScore &&
+            lockValidationFailed == other.lockValidationFailed &&
+            colorFingerprint == other.colorFingerprint &&
+            unreliableSquareIndices == other.unreliableSquareIndices &&
+            uncertainSquares == other.uncertainSquares
     }
 
     override fun hashCode(): Int {
@@ -142,6 +211,12 @@ data class RecognitionResult(
         result = 31 * result + frameWidth
         result = 31 * result + frameHeight
         result = 31 * result + manualOverrideMask.contentHashCode()
+        result = 31 * result + recognitionPath.hashCode()
+        result = 31 * result + (boardnessScore?.hashCode() ?: 0)
+        result = 31 * result + lockValidationFailed.hashCode()
+        result = 31 * result + (colorFingerprint?.hashCode() ?: 0)
+        result = 31 * result + unreliableSquareIndices.hashCode()
+        result = 31 * result + uncertainSquares.hashCode()
         return result
     }
 }

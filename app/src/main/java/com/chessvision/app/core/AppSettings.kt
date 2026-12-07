@@ -16,6 +16,25 @@ enum class OrientationMode(val label: String) {
 }
 
 /**
+ * Strategy for choosing active side to move during board analysis.
+ */
+enum class TurnMode(val label: String) {
+    AUTO("Otomatis"),
+    WHITE("Putih"),
+    BLACK("Hitam");
+
+    fun resolveSide(orientation: BoardOrientation): FenPosition.Side = when (this) {
+        AUTO -> if (orientation == BoardOrientation.BLACK_BOTTOM) {
+            FenPosition.Side.BLACK
+        } else {
+            FenPosition.Side.WHITE
+        }
+        WHITE -> FenPosition.Side.WHITE
+        BLACK -> FenPosition.Side.BLACK
+    }
+}
+
+/**
  * CPU throttling preset governing ONNX thread budget and effective frame cadence.
  */
 enum class CpuUsageMode(
@@ -35,9 +54,14 @@ data class AppSettings(
     val recognitionIntervalMs: Long = DEFAULT_RECOGNITION_INTERVAL_MS,
     val confidenceThreshold: Float = DEFAULT_CONFIDENCE_THRESHOLD,
     val engineDepth: Int = DEFAULT_ENGINE_DEPTH,
+    val engineMoveTimeMs: Long = DEFAULT_ENGINE_MOVETIME_MS,
     val engineThreads: Int = DEFAULT_ENGINE_THREADS,
     val orientationMode: OrientationMode = OrientationMode.AUTO,
-    val cpuUsageMode: CpuUsageMode = CpuUsageMode.BALANCED
+    val cpuUsageMode: CpuUsageMode = CpuUsageMode.BALANCED,
+    val turnMode: TurnMode = TurnMode.AUTO,
+    val saveDebugFrames: Boolean = false,
+    val autoLockBoard: Boolean = true,
+    val boardLock: BoardLock? = null
 ) {
     val effectiveIntervalMs: Long
         get() = maxOf(recognitionIntervalMs, cpuUsageMode.minIntervalMs)
@@ -52,12 +76,16 @@ data class AppSettings(
         const val DEFAULT_CONFIDENCE_THRESHOLD = 0.70f
 
         const val MIN_ENGINE_DEPTH = 4
-        const val MAX_ENGINE_DEPTH = 18
-        const val DEFAULT_ENGINE_DEPTH = 10
+        const val MAX_ENGINE_DEPTH = 20
+        const val DEFAULT_ENGINE_DEPTH = 14
+
+        const val MIN_ENGINE_MOVETIME_MS = 1000L
+        const val MAX_ENGINE_MOVETIME_MS = 10_000L
+        const val DEFAULT_ENGINE_MOVETIME_MS = 3_000L
 
         const val MIN_ENGINE_THREADS = 1
         const val MAX_ENGINE_THREADS = 4
-        const val DEFAULT_ENGINE_THREADS = 1
+        const val DEFAULT_ENGINE_THREADS = 2
     }
 }
 
@@ -90,33 +118,54 @@ class AppSettingsRepository(context: Context) {
         val interval = prefs.getLong(KEY_INTERVAL_MS, AppSettings.DEFAULT_RECOGNITION_INTERVAL_MS)
         val threshold = prefs.getFloat(KEY_CONFIDENCE_THRESHOLD, AppSettings.DEFAULT_CONFIDENCE_THRESHOLD)
         val depth = prefs.getInt(KEY_ENGINE_DEPTH, AppSettings.DEFAULT_ENGINE_DEPTH)
+        val moveTimeMs = prefs.getLong(KEY_ENGINE_MOVETIME_MS, AppSettings.DEFAULT_ENGINE_MOVETIME_MS)
         val threads = prefs.getInt(KEY_ENGINE_THREADS, AppSettings.DEFAULT_ENGINE_THREADS)
         val orientName = prefs.getString(KEY_ORIENTATION_MODE, OrientationMode.AUTO.name)
         val cpuName = prefs.getString(KEY_CPU_USAGE_MODE, CpuUsageMode.BALANCED.name)
+        val turnName = prefs.getString(KEY_TURN_MODE, TurnMode.AUTO.name)
+        val saveDebug = prefs.getBoolean(KEY_SAVE_DEBUG_FRAMES, false)
+        val autoLockBoard = prefs.getBoolean(KEY_AUTO_LOCK_BOARD, true)
+        val boardLock = BoardLock.deserialize(prefs.getString(KEY_BOARD_LOCK, null))
 
         return sanitize(
             AppSettings(
                 recognitionIntervalMs = interval,
                 confidenceThreshold = threshold,
                 engineDepth = depth,
+                engineMoveTimeMs = moveTimeMs,
                 engineThreads = threads,
                 orientationMode = OrientationMode.entries.firstOrNull { it.name == orientName }
                     ?: OrientationMode.AUTO,
                 cpuUsageMode = CpuUsageMode.entries.firstOrNull { it.name == cpuName }
-                    ?: CpuUsageMode.BALANCED
+                    ?: CpuUsageMode.BALANCED,
+                turnMode = TurnMode.entries.firstOrNull { it.name == turnName }
+                    ?: TurnMode.AUTO,
+                saveDebugFrames = saveDebug,
+                autoLockBoard = autoLockBoard,
+                boardLock = boardLock
             )
         )
     }
 
     private fun saveToPrefs(value: AppSettings) {
-        prefs.edit()
+        val editor = prefs.edit()
             .putLong(KEY_INTERVAL_MS, value.recognitionIntervalMs)
             .putFloat(KEY_CONFIDENCE_THRESHOLD, value.confidenceThreshold)
             .putInt(KEY_ENGINE_DEPTH, value.engineDepth)
+            .putLong(KEY_ENGINE_MOVETIME_MS, value.engineMoveTimeMs)
             .putInt(KEY_ENGINE_THREADS, value.engineThreads)
             .putString(KEY_ORIENTATION_MODE, value.orientationMode.name)
             .putString(KEY_CPU_USAGE_MODE, value.cpuUsageMode.name)
-            .apply()
+            .putString(KEY_TURN_MODE, value.turnMode.name)
+            .putBoolean(KEY_SAVE_DEBUG_FRAMES, value.saveDebugFrames)
+            .putBoolean(KEY_AUTO_LOCK_BOARD, value.autoLockBoard)
+        val serializedLock = value.boardLock?.takeIf { it.isValid() }?.serialize()
+        if (serializedLock != null) {
+            editor.putString(KEY_BOARD_LOCK, serializedLock)
+        } else {
+            editor.remove(KEY_BOARD_LOCK)
+        }
+        editor.apply()
     }
 
     private fun sanitize(raw: AppSettings): AppSettings {
@@ -133,10 +182,15 @@ class AppSettingsRepository(context: Context) {
                 AppSettings.MIN_ENGINE_DEPTH,
                 AppSettings.MAX_ENGINE_DEPTH
             ),
+            engineMoveTimeMs = raw.engineMoveTimeMs.coerceIn(
+                AppSettings.MIN_ENGINE_MOVETIME_MS,
+                AppSettings.MAX_ENGINE_MOVETIME_MS
+            ),
             engineThreads = raw.engineThreads.coerceIn(
                 AppSettings.MIN_ENGINE_THREADS,
                 AppSettings.MAX_ENGINE_THREADS
-            )
+            ),
+            boardLock = raw.boardLock?.takeIf { it.isValid() }
         )
     }
 
@@ -145,8 +199,13 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_INTERVAL_MS = "recognition_interval_ms"
         private const val KEY_CONFIDENCE_THRESHOLD = "confidence_threshold"
         private const val KEY_ENGINE_DEPTH = "engine_depth"
+        private const val KEY_ENGINE_MOVETIME_MS = "engine_movetime_ms"
         private const val KEY_ENGINE_THREADS = "engine_threads"
         private const val KEY_ORIENTATION_MODE = "orientation_mode"
         private const val KEY_CPU_USAGE_MODE = "cpu_usage_mode"
+        private const val KEY_TURN_MODE = "turn_mode"
+        private const val KEY_SAVE_DEBUG_FRAMES = "save_debug_frames"
+        private const val KEY_AUTO_LOCK_BOARD = "auto_lock_board"
+        private const val KEY_BOARD_LOCK = "board_lock"
     }
 }

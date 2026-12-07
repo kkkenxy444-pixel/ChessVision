@@ -1,5 +1,6 @@
 package com.chessvision.app.recognition
 
+import com.chessvision.app.core.BoardColorFingerprint
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
@@ -23,7 +24,7 @@ object BoardDetector {
     private const val MAX_CANDIDATE_SEQS = 5
     private const val HALF_RES_ABOVE = 1000
     private const val MAX_ASPECT_ERROR = 0.08
-    private const val MIN_BOARDNESS = 0.5f
+    const val MIN_BOARDNESS = 0.5f
 
     private val BLUR_RADII = intArrayOf(1, 2, 3, 4)
     private val HALF_RES_BLUR_RADII = intArrayOf(0, 1, 2)
@@ -98,11 +99,27 @@ object BoardDetector {
     }
 
     /**
-     * Refines a candidate bounding box by local checkerboard-correlation grid snapping.
+     * Computes a tight shift bound (±1/2 square) for snapping a locked chessboard region.
      */
-    fun snapCorners(img: GrayImage, box: BoardCorners): BoardCorners {
+    fun lockedSnapMaxShiftPx(box: BoardCorners): Int {
+        val tile = min(box.width, box.height) / 8.0
+        return max(2, (tile * 0.5).roundToInt())
+    }
+
+    /**
+     * Refines a candidate bounding box by local checkerboard-correlation grid snapping.
+     * When [maxShiftPx] is provided, the resulting offset `(dx, dy)` is strictly bounded within
+     * `[-maxShiftPx, +maxShiftPx]` on each axis.
+     */
+    fun snapCorners(
+        img: GrayImage,
+        box: BoardCorners,
+        maxShiftPx: Int? = null
+    ): BoardCorners {
         val tile = (box.x1 - box.x0) / 8.0
-        val radius = max(2, (tile / 3.0).roundToInt())
+        val defaultRadius = max(2, (tile / 3.0).roundToInt())
+        val clampLimit = maxShiftPx?.coerceAtLeast(0)
+        val radius = clampLimit ?: defaultRadius
         var bestDx = 0
         var bestDy = 0
         var bestScore = Double.NEGATIVE_INFINITY
@@ -116,6 +133,7 @@ object BoardDetector {
             }
         }
 
+        evalAt(0, 0)
         var dy = -radius
         while (dy <= radius) {
             var dx = -radius
@@ -128,8 +146,12 @@ object BoardDetector {
 
         val cx = bestDx
         val cy = bestDy
-        for (fy in (cy - 2)..(cy + 2)) {
-            for (fx in (cx - 2)..(cx + 2)) {
+        val minFy = if (clampLimit != null) max(-clampLimit, cy - 2) else cy - 2
+        val maxFy = if (clampLimit != null) min(clampLimit, cy + 2) else cy + 2
+        val minFx = if (clampLimit != null) max(-clampLimit, cx - 2) else cx - 2
+        val maxFx = if (clampLimit != null) min(clampLimit, cx + 2) else cx + 2
+        for (fy in minFy..maxFy) {
+            for (fx in minFx..maxFx) {
                 evalAt(fx, fy)
             }
         }
@@ -139,6 +161,41 @@ object BoardDetector {
             x1 = box.x1 + bestDx,
             y1 = box.y1 + bestDy
         )
+    }
+
+    /**
+     * Computes average corner-sampled luma (`0..255`) of light squares (`(r + c) % 2 == 0`)
+     * versus dark squares (`(r + c) % 2 == 1`) inside [box].
+     */
+    fun extractColorFingerprint(img: GrayImage, box: BoardCorners): BoardColorFingerprint? {
+        val tw = (box.x1 - box.x0) / 8.0
+        val th = (box.y1 - box.y0) / 8.0
+        if (tw < 6.0 || th < 6.0) return null
+        val patch = max(1, (tw / 10.0).roundToInt())
+        var lightSum = 0.0
+        var lightCount = 0
+        var darkSum = 0.0
+        var darkCount = 0
+
+        for (r in 0 until 8) {
+            for (c in 0 until 8) {
+                val bg = tileBackground(img, box.x0 + c * tw, box.y0 + r * th, tw, th, patch)
+                    ?: continue
+                if ((r + c) % 2 == 0) {
+                    lightSum += bg
+                    lightCount++
+                } else {
+                    darkSum += bg
+                    darkCount++
+                }
+            }
+        }
+        if (lightCount < 24 || darkCount < 24) return null
+        val fp = BoardColorFingerprint(
+            lightLuma = (lightSum / lightCount).toFloat(),
+            darkLuma = (darkSum / darkCount).toFloat()
+        )
+        return fp.takeIf { it.isValid() }
     }
 
     /**
