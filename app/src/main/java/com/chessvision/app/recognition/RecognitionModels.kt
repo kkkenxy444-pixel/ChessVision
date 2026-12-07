@@ -16,6 +16,21 @@ enum class RecognitionPath(val label: String) {
 }
 
 /**
+ * Summary of ONNX-confidence-guided local bounding-box refinement.
+ */
+data class BoxRefinementReport(
+    val used: Boolean = false,
+    val offsetX: Int = 0,
+    val offsetY: Int = 0,
+    val sizeDelta: Int = 0,
+    val meanBefore: Float = 0f,
+    val meanAfter: Float = 0f,
+    val candidatesEvaluated: Int = 0,
+    val durationMs: Long = 0L,
+    val timedOut: Boolean = false
+)
+
+/**
  * Diagnostic metadata emitted alongside every recognition attempt, including when no board is found.
  */
 data class RecognitionDiagnostics(
@@ -26,7 +41,8 @@ data class RecognitionDiagnostics(
     val lockedAreaBoardness: Float? = null,
     val lockMode: BoardLockMode = BoardLockMode.NONE,
     val frameWidth: Int = 0,
-    val frameHeight: Int = 0
+    val frameHeight: Int = 0,
+    val refinement: BoxRefinementReport = BoxRefinementReport()
 )
 
 /**

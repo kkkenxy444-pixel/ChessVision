@@ -624,15 +624,60 @@ class OverlayService : Service() {
                         isManualLock = isManualLock,
                         ignoreRegions = ignoreRegions
                     )
-                    onDiagnostics(recognitionOutcome.diagnostics)
+                    var diagnostics = recognitionOutcome.diagnostics
+                    if (diagnostics.refinement.used) {
+                        timing.addRefineMs(diagnostics.refinement.durationMs)
+                    }
                     val rawRecognition = recognitionOutcome.result
                     val recognition = rawRecognition?.let {
                         OverlayTurnResolver.applyTurn(it, settings.turnMode)
                     }
-                    val outcome = OverlayAnalysisValidator.validate(
+                    var outcome = OverlayAnalysisValidator.validate(
                         recognition = recognition,
                         confidenceThreshold = settings.confidenceThreshold
                     )
+                    // When creating an automatic lock on this tap, run ONNX refinement once
+                    // if not already run so the persisted lock stores optimal corners.
+                    if (outcome is OverlayValidationOutcome.Valid &&
+                        !diagnostics.refinement.used &&
+                        boardLockTracker.willCreateAutoLock(
+                            currentLock = settings.boardLock,
+                            validRec = outcome.recognition,
+                            autoLockEnabled = settings.autoLockBoard
+                        )
+                    ) {
+                        val lockRefined = runtime.recognizer.refineBitmapCornersForLock(
+                            bitmap = bitmap,
+                            initialCorners = outcome.recognition.corners,
+                            sideToMove = initialSide,
+                            confidenceThreshold = settings.confidenceThreshold,
+                            orientationMode = settings.orientationMode,
+                            ignoreRegions = ignoreRegions
+                        )
+                        timing.addRefineMs(lockRefined.report.durationMs)
+                        diagnostics = diagnostics.copy(refinement = lockRefined.report)
+                        val refinedRec = lockRefined.result?.let {
+                            OverlayTurnResolver.applyTurn(it, settings.turnMode)
+                        }
+                        if (refinedRec != null && refinedRec.plausible) {
+                            val gray = BitmapConverter.toGrayImage(bitmap)
+                            val updatedFp = BoardDetector.extractColorFingerprint(gray, refinedRec.corners)
+                            val updatedBoardness = BoardDetector.boardness(gray, refinedRec.corners)
+                            val enriched = refinedRec.copy(
+                                recognitionPath = outcome.recognition.recognitionPath,
+                                boardnessScore = updatedBoardness,
+                                colorFingerprint = updatedFp ?: outcome.recognition.colorFingerprint
+                            )
+                            val revalidated = OverlayAnalysisValidator.validate(
+                                recognition = enriched,
+                                confidenceThreshold = settings.confidenceThreshold
+                            )
+                            if (revalidated is OverlayValidationOutcome.Valid) {
+                                outcome = revalidated
+                            }
+                        }
+                    }
+                    onDiagnostics(diagnostics)
                     timing.addOnnxMs(
                         durationMs = SystemClock.elapsedRealtime() - onnxStartMs,
                         mutexWaitDurationMs = mutexWaitMs
@@ -649,7 +694,7 @@ class OverlayService : Service() {
                                 recognition = recognition,
                                 rejectionMessage = outcome.message,
                                 settings = settings,
-                                diagnostics = recognitionOutcome.diagnostics
+                                diagnostics = diagnostics
                             )
                         }
                     }
@@ -1051,34 +1096,60 @@ class OverlayService : Service() {
                         frame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
                     }
                     if (frame != null) {
+                        val settings = settingsRepository.settings.value
+                        val initialSide = settings.turnMode.resolveSide(lastDetectedOrientation)
                         frame.consume { bitmap ->
-                            withContext(Dispatchers.Default) {
-                                val gray = BitmapConverter.toGrayImage(bitmap)
-                                val rawCorners = BoardCoordinateMapper.screenRectToFrameCorners(
-                                    rect = rect,
-                                    screenWidth = screenW,
-                                    screenHeight = screenH,
-                                    frameWidth = gray.width,
-                                    frameHeight = gray.height,
-                                    windowOffsetX = windowOffsetX,
-                                    windowOffsetY = windowOffsetY
-                                ) ?: return@withContext null
-                                val maxShift = BoardDetector.lockedSnapMaxShiftPx(rawCorners)
-                                val snapped = BoardDetector.snapCorners(
+                            val gray = withContext(Dispatchers.Default) {
+                                BitmapConverter.toGrayImage(bitmap)
+                            }
+                            val rawCorners = BoardCoordinateMapper.screenRectToFrameCorners(
+                                rect = rect,
+                                screenWidth = screenW,
+                                screenHeight = screenH,
+                                frameWidth = gray.width,
+                                frameHeight = gray.height,
+                                windowOffsetX = windowOffsetX,
+                                windowOffsetY = windowOffsetY
+                            ) ?: return@consume null
+                            val maxShift = BoardDetector.lockedSnapMaxShiftPx(rawCorners)
+                            val snapped = withContext(Dispatchers.Default) {
+                                BoardDetector.snapCorners(
                                     img = gray,
                                     box = rawCorners,
                                     maxShiftPx = maxShift
                                 )
-                                val fingerprint = BoardDetector.extractColorFingerprint(gray, snapped)
-                                BoardLock.fromPixelCorners(
-                                    corners = snapped,
-                                    frameWidth = gray.width,
-                                    frameHeight = gray.height,
-                                    isManual = true,
-                                    colorFingerprint = fingerprint,
-                                    ignoreRegions = ignoreRegions
-                                )
                             }
+                            val finalCorners = if (runtime.modelError.value == null) {
+                                runCatching {
+                                    runtime.recognitionMutex.withLock {
+                                        if (!runtime.recognizer.isReady()) {
+                                            runtime.recognizer.warmUp(settings.cpuUsageMode.onnxThreads)
+                                        }
+                                        val refined = runtime.recognizer.refineCornersForLock(
+                                            gray = gray,
+                                            initialCorners = snapped,
+                                            sideToMove = initialSide,
+                                            confidenceThreshold = settings.confidenceThreshold,
+                                            orientationMode = settings.orientationMode,
+                                            ignoreRegions = ignoreRegions
+                                        )
+                                        refined.result?.corners ?: snapped
+                                    }
+                                }.getOrElse { snapped }
+                            } else {
+                                snapped
+                            }
+                            val fingerprint = withContext(Dispatchers.Default) {
+                                BoardDetector.extractColorFingerprint(gray, finalCorners)
+                            }
+                            BoardLock.fromPixelCorners(
+                                corners = finalCorners,
+                                frameWidth = gray.width,
+                                frameHeight = gray.height,
+                                isManual = true,
+                                colorFingerprint = fingerprint,
+                                ignoreRegions = ignoreRegions
+                            )
                         }
                     } else {
                         null

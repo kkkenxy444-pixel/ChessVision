@@ -6,11 +6,14 @@ import com.chessvision.app.core.BoardLock
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.core.FenPosition
 import com.chessvision.app.overlay.BoardLockTracker
+import com.chessvision.app.overlay.OverlayAnalysisValidator
 import com.chessvision.app.overlay.OverlayValidationOutcome
 import com.chessvision.app.recognition.BoardCorners
 import com.chessvision.app.recognition.RecognitionDiagnostics
+import com.chessvision.app.recognition.RecognitionIssue
 import com.chessvision.app.recognition.RecognitionPath
 import com.chessvision.app.recognition.RecognitionResult
+import com.chessvision.app.recognition.UncertainSquare
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -276,5 +279,51 @@ class AutoLockTest {
         assertFalse(t2.nextLock!!.isManual)
         assertTrue(t2.nextLock!!.matchesFrameSize(1600, 720))
         assertEquals(landscapeCorners, t2.nextLock!!.toPixelCorners(1600, 720))
+    }
+
+    @Test
+    fun `auto lock counts tolerant-gate accepted analyses as successes and reports willCreateAutoLock`() {
+        val tracker = BoardLockTracker()
+        val corners = BoardCorners(40, 320, 680, 960)
+        val confs = FloatArray(64) { i -> if (i == 63) 0.52f else 0.96f }
+        val tolerantRec = validRecognition(corners).copy(
+            squareConfidences = confs,
+            meanConfidence = confs.average().toFloat(),
+            minConfidence = 0.52f,
+            reliable = false,
+            needsReview = true,
+            validationIssues = listOf(RecognitionIssue.LOW_CONFIDENCE),
+            uncertainSquares = listOf(UncertainSquare("h8", 0.52f))
+        )
+        val outcome1 = OverlayAnalysisValidator.validate(tolerantRec)
+        assertTrue(outcome1 is OverlayValidationOutcome.Valid)
+        assertTrue((outcome1 as OverlayValidationOutcome.Valid).acceptedWithUncertainSquares)
+
+        assertFalse(tracker.willCreateAutoLock(null, outcome1.recognition, autoLockEnabled = true))
+        val t1 = tracker.onTapCompleted(
+            currentLock = null,
+            frameWidth = 720,
+            frameHeight = 1600,
+            diagnostics = fullDiagnostics(),
+            outcome = outcome1,
+            autoLockEnabled = true
+        )
+        assertFalse(t1.lockChanged)
+
+        // Second consecutive tolerant-accepted analysis triggers willCreateAutoLock and creates auto-lock
+        val outcome2 = OverlayAnalysisValidator.validate(tolerantRec) as OverlayValidationOutcome.Valid
+        assertTrue(tracker.willCreateAutoLock(null, outcome2.recognition, autoLockEnabled = true))
+        val t2 = tracker.onTapCompleted(
+            currentLock = null,
+            frameWidth = 720,
+            frameHeight = 1600,
+            diagnostics = fullDiagnostics(),
+            outcome = outcome2,
+            autoLockEnabled = true
+        )
+        assertTrue(t2.lockChanged)
+        assertTrue(t2.autoLockCreated)
+        assertNotNull(t2.nextLock)
+        assertFalse(t2.nextLock!!.isManual)
     }
 }

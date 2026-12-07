@@ -101,5 +101,28 @@ class OverlayTimingTrackerTest {
         assertEquals(0L, snapshot.onnxMs)
         assertEquals(0L, snapshot.mutexWaitMs)
         assertEquals(0L, snapshot.engineMs)
+        assertEquals(0L, snapshot.refineMs)
+    }
+
+    @Test
+    fun `records box refinement duration and includes it in log and debug toast when positive`() {
+        var now = 3_000L
+        val tracker = OverlayTimingTracker { now }
+
+        now += 100L
+        tracker.addFrameWaitMs(100L)
+        now += 520L
+        tracker.addOnnxMs(durationMs = 520L, mutexWaitDurationMs = 10L)
+        tracker.addRefineMs(340L)
+        now += 1_200L
+        tracker.addEngineSearchMs(1_200L)
+
+        val snapshot = tracker.finish("success")
+        assertEquals(340L, snapshot.refineMs)
+        assertTrue(snapshot.formatLogMessage().contains("refine=340ms"))
+        assertEquals(
+            "total 1820 ms (frame 100, ONNX 520, refine 340, engine 1200)",
+            snapshot.formatDebugToast()
+        )
     }
 }

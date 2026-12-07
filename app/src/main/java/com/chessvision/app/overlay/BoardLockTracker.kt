@@ -43,6 +43,26 @@ class BoardLockTracker {
         pendingCandidate = null
     }
 
+    /**
+     * Read-only preview returning true when [validRec] will trigger auto-lock creation on this tap
+     * (so the caller can run ONNX box refinement once before persisting the lock).
+     */
+    fun willCreateAutoLock(
+        currentLock: BoardLock?,
+        validRec: com.chessvision.app.recognition.RecognitionResult,
+        autoLockEnabled: Boolean
+    ): Boolean {
+        if (!autoLockEnabled || !validRec.plausible) return false
+        if (currentLock != null && currentLock.matchesFrameSize(validRec.frameWidth, validRec.frameHeight)) {
+            return false
+        }
+        if (currentLock != null && currentLock.isManual) return false
+        val prev = pendingCandidate ?: return false
+        return prev.frameWidth == validRec.frameWidth &&
+            prev.frameHeight == validRec.frameHeight &&
+            areCornersWithinTolerance(prev.corners, validRec.corners)
+    }
+
     fun onTapCompleted(
         currentLock: BoardLock?,
         frameWidth: Int,

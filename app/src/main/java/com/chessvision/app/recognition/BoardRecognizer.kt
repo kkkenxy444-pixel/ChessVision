@@ -55,7 +55,8 @@ interface BoardRecognizer : AutoCloseable {
  */
 class ChessBoardRecognizer(
     private val classifier: TileClassifier,
-    private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default
+    private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) : BoardRecognizer {
 
     private data class CandidateRead(
@@ -111,7 +112,9 @@ class ChessBoardRecognizer(
         lockedCorners: BoardCorners? = null,
         lockedColorFingerprint: BoardColorFingerprint? = null,
         isManualLock: Boolean = false,
-        ignoreRegions: List<BoardIgnoreRegion> = emptyList()
+        ignoreRegions: List<BoardIgnoreRegion> = emptyList(),
+        enableBoxRefinement: Boolean = true,
+        refinementBudgetMs: Long = BoardBoxRefiner.DEFAULT_TIME_BUDGET_MS
     ): RecognitionOutcome = withContext(computeDispatcher) {
         val gray = BitmapConverter.toGrayImage(bitmap)
         val scaledLocked = lockedCorners?.let {
@@ -125,7 +128,9 @@ class ChessBoardRecognizer(
             lockedCorners = scaledLocked,
             lockedColorFingerprint = lockedColorFingerprint,
             isManualLock = isManualLock,
-            ignoreRegions = ignoreRegions
+            ignoreRegions = ignoreRegions,
+            enableBoxRefinement = enableBoxRefinement,
+            refinementBudgetMs = refinementBudgetMs
         )
     }
 
@@ -157,7 +162,9 @@ class ChessBoardRecognizer(
         lockedCorners: BoardCorners? = null,
         lockedColorFingerprint: BoardColorFingerprint? = null,
         isManualLock: Boolean = false,
-        ignoreRegions: List<BoardIgnoreRegion> = emptyList()
+        ignoreRegions: List<BoardIgnoreRegion> = emptyList(),
+        enableBoxRefinement: Boolean = true,
+        refinementBudgetMs: Long = BoardBoxRefiner.DEFAULT_TIME_BUDGET_MS
     ): RecognitionOutcome = withContext(computeDispatcher) {
         recognizeGrayWithDiagnosticsInternal(
             gray = gray,
@@ -167,7 +174,61 @@ class ChessBoardRecognizer(
             lockedCorners = lockedCorners,
             lockedColorFingerprint = lockedColorFingerprint,
             isManualLock = isManualLock,
-            ignoreRegions = ignoreRegions
+            ignoreRegions = ignoreRegions,
+            enableBoxRefinement = enableBoxRefinement,
+            refinementBudgetMs = refinementBudgetMs
+        )
+    }
+
+    /**
+     * Runs ONNX-confidence box refinement once around [initialCorners] so newly created manual
+     * or automatic board locks persist optimal corners and future taps require only one inference.
+     */
+    suspend fun refineCornersForLock(
+        gray: GrayImage,
+        initialCorners: BoardCorners,
+        sideToMove: FenPosition.Side = FenPosition.Side.WHITE,
+        confidenceThreshold: Float = RecognitionPostProcessor.CONFIDENCE_FLOOR,
+        orientationMode: OrientationMode = OrientationMode.AUTO,
+        ignoreRegions: List<BoardIgnoreRegion> = emptyList(),
+        timeBudgetMs: Long = BoardBoxRefiner.DEFAULT_TIME_BUDGET_MS
+    ): BoxRefinementResult = withContext(computeDispatcher) {
+        BoardBoxRefiner.refine(
+            gray = gray,
+            initialCorners = initialCorners,
+            initialResult = null,
+            classifier = classifier,
+            sideToMove = sideToMove,
+            confidenceThreshold = confidenceThreshold,
+            orientationMode = orientationMode,
+            ignoreRegions = ignoreRegions,
+            timeBudgetMs = timeBudgetMs,
+            clockMs = clockMs
+        )
+    }
+
+    suspend fun refineBitmapCornersForLock(
+        bitmap: Bitmap,
+        initialCorners: BoardCorners,
+        sideToMove: FenPosition.Side = FenPosition.Side.WHITE,
+        confidenceThreshold: Float = RecognitionPostProcessor.CONFIDENCE_FLOOR,
+        orientationMode: OrientationMode = OrientationMode.AUTO,
+        ignoreRegions: List<BoardIgnoreRegion> = emptyList(),
+        timeBudgetMs: Long = BoardBoxRefiner.DEFAULT_TIME_BUDGET_MS
+    ): BoxRefinementResult = withContext(computeDispatcher) {
+        val gray = BitmapConverter.toGrayImage(bitmap)
+        val scaled = scaleCornersToGray(initialCorners, bitmap.width, bitmap.height, gray.width, gray.height)
+        BoardBoxRefiner.refine(
+            gray = gray,
+            initialCorners = scaled,
+            initialResult = null,
+            classifier = classifier,
+            sideToMove = sideToMove,
+            confidenceThreshold = confidenceThreshold,
+            orientationMode = orientationMode,
+            ignoreRegions = ignoreRegions,
+            timeBudgetMs = timeBudgetMs,
+            clockMs = clockMs
         )
     }
 
@@ -183,7 +244,9 @@ class ChessBoardRecognizer(
         lockedCorners: BoardCorners?,
         lockedColorFingerprint: BoardColorFingerprint?,
         isManualLock: Boolean,
-        ignoreRegions: List<BoardIgnoreRegion>
+        ignoreRegions: List<BoardIgnoreRegion>,
+        enableBoxRefinement: Boolean,
+        refinementBudgetMs: Long
     ): RecognitionOutcome {
         if (lockedCorners != null) {
             return recognizeWithLock(
@@ -194,17 +257,30 @@ class ChessBoardRecognizer(
                 ignoreRegions = ignoreRegions,
                 sideToMove = sideToMove,
                 confidenceThreshold = confidenceThreshold,
-                orientationMode = orientationMode
+                orientationMode = orientationMode,
+                enableBoxRefinement = enableBoxRefinement,
+                refinementBudgetMs = refinementBudgetMs
             )
         }
 
-        val full = recognizeGrayFullPipeline(
+        val rawFull = recognizeGrayFullPipeline(
             gray = gray,
             sideToMove = sideToMove,
             confidenceThreshold = confidenceThreshold,
             orientationMode = orientationMode,
             ignoreRegions = ignoreRegions
-        )?.let {
+        )
+        val (refinedFull, refinementReport) = maybeRefine(
+            gray = gray,
+            result = rawFull,
+            sideToMove = sideToMove,
+            confidenceThreshold = confidenceThreshold,
+            orientationMode = orientationMode,
+            ignoreRegions = ignoreRegions,
+            enableBoxRefinement = enableBoxRefinement,
+            refinementBudgetMs = refinementBudgetMs
+        )
+        val full = refinedFull?.let {
             enrichWithBoardMetrics(
                 gray = gray,
                 result = it,
@@ -222,7 +298,8 @@ class ChessBoardRecognizer(
                 lockedAreaBoardness = null,
                 lockMode = BoardLockMode.NONE,
                 frameWidth = gray.width,
-                frameHeight = gray.height
+                frameHeight = gray.height,
+                refinement = refinementReport
             )
         )
     }
@@ -235,7 +312,9 @@ class ChessBoardRecognizer(
         ignoreRegions: List<BoardIgnoreRegion>,
         sideToMove: FenPosition.Side,
         confidenceThreshold: Float,
-        orientationMode: OrientationMode
+        orientationMode: OrientationMode,
+        enableBoxRefinement: Boolean,
+        refinementBudgetMs: Long
     ): RecognitionOutcome {
         val lockMode = if (isManualLock) BoardLockMode.MANUAL else BoardLockMode.AUTO
         val validGeometry = lockedCorners.width >= MIN_LOCKED_BOARD_PX &&
@@ -255,7 +334,7 @@ class ChessBoardRecognizer(
             if (boardnessOk && fingerprintOk) {
                 val singleRead = readAll(gray, listOf(snapped), ignoreRegions).firstOrNull()
                 if (singleRead != null) {
-                    val fastResult = RecognitionPostProcessor.buildRecognitionResult(
+                    val baseFast = RecognitionPostProcessor.buildRecognitionResult(
                         prediction = singleRead.prediction,
                         corners = singleRead.corners,
                         frameWidth = gray.width,
@@ -265,11 +344,33 @@ class ChessBoardRecognizer(
                         confidenceThreshold = confidenceThreshold,
                         orientationMode = orientationMode,
                         unreliableVisualSquares = singleRead.unreliableVisualSquares
-                    ).copy(
+                    )
+                    val (refinedFast, fastRefinement) = maybeRefine(
+                        gray = gray,
+                        result = baseFast,
+                        sideToMove = sideToMove,
+                        confidenceThreshold = confidenceThreshold,
+                        orientationMode = orientationMode,
+                        ignoreRegions = ignoreRegions,
+                        enableBoxRefinement = enableBoxRefinement,
+                        refinementBudgetMs = refinementBudgetMs
+                    )
+                    val activeFast = refinedFast ?: baseFast
+                    val finalBoardness = if (activeFast.corners == snapped) {
+                        snappedBoardness
+                    } else {
+                        BoardDetector.boardness(gray, activeFast.corners)
+                    }
+                    val finalFingerprint = if (activeFast.corners == snapped) {
+                        snappedFingerprint
+                    } else {
+                        BoardDetector.extractColorFingerprint(gray, activeFast.corners)
+                    }
+                    val fastResult = activeFast.copy(
                         recognitionPath = RecognitionPath.LOCKED_FAST_PATH,
-                        boardnessScore = snappedBoardness,
+                        boardnessScore = finalBoardness,
                         lockValidationFailed = false,
-                        colorFingerprint = snappedFingerprint
+                        colorFingerprint = finalFingerprint
                     )
 
                     if (fastResult.plausible) {
@@ -277,25 +378,37 @@ class ChessBoardRecognizer(
                             result = fastResult,
                             diagnostics = RecognitionDiagnostics(
                                 path = RecognitionPath.LOCKED_FAST_PATH,
-                                boardness = snappedBoardness,
+                                boardness = finalBoardness,
                                 lockValidationFailed = false,
                                 manualLockFallbackTriggered = false,
                                 lockedAreaBoardness = snappedBoardness,
                                 lockMode = lockMode,
                                 frameWidth = gray.width,
-                                frameHeight = gray.height
+                                frameHeight = gray.height,
+                                refinement = fastRefinement
                             )
                         )
                     }
 
                     if (isManualLock) {
-                        val fallback = recognizeGrayFullPipeline(
+                        val rawFallback = recognizeGrayFullPipeline(
                             gray = gray,
                             sideToMove = sideToMove,
                             confidenceThreshold = confidenceThreshold,
                             orientationMode = orientationMode,
                             ignoreRegions = ignoreRegions
-                        )?.let {
+                        )
+                        val (refinedFallback, fbRefinement) = maybeRefine(
+                            gray = gray,
+                            result = rawFallback,
+                            sideToMove = sideToMove,
+                            confidenceThreshold = confidenceThreshold,
+                            orientationMode = orientationMode,
+                            ignoreRegions = ignoreRegions,
+                            enableBoxRefinement = enableBoxRefinement,
+                            refinementBudgetMs = refinementBudgetMs
+                        )
+                        val fallback = refinedFallback?.let {
                             enrichWithBoardMetrics(
                                 gray = gray,
                                 result = it,
@@ -307,6 +420,7 @@ class ChessBoardRecognizer(
                             recognitionPath = RecognitionPath.LOCKED_FALLBACK,
                             lockValidationFailed = true
                         )
+                        val chosenReport = if (fbRefinement.used) fbRefinement else fastRefinement
                         return RecognitionOutcome(
                             result = chosen,
                             diagnostics = RecognitionDiagnostics(
@@ -317,7 +431,8 @@ class ChessBoardRecognizer(
                                 lockedAreaBoardness = snappedBoardness,
                                 lockMode = lockMode,
                                 frameWidth = gray.width,
-                                frameHeight = gray.height
+                                frameHeight = gray.height,
+                                refinement = chosenReport
                             )
                         )
                     }
@@ -327,26 +442,38 @@ class ChessBoardRecognizer(
                         result = failedFast,
                         diagnostics = RecognitionDiagnostics(
                             path = RecognitionPath.LOCKED_FAST_PATH,
-                            boardness = snappedBoardness,
+                            boardness = finalBoardness,
                             lockValidationFailed = true,
                             manualLockFallbackTriggered = false,
                             lockedAreaBoardness = snappedBoardness,
                             lockMode = lockMode,
                             frameWidth = gray.width,
-                            frameHeight = gray.height
+                            frameHeight = gray.height,
+                            refinement = fastRefinement
                         )
                     )
                 }
             }
         }
 
-        val fallback = recognizeGrayFullPipeline(
+        val rawFallback = recognizeGrayFullPipeline(
             gray = gray,
             sideToMove = sideToMove,
             confidenceThreshold = confidenceThreshold,
             orientationMode = orientationMode,
             ignoreRegions = ignoreRegions
-        )?.let {
+        )
+        val (refinedFallback, fbRefinement) = maybeRefine(
+            gray = gray,
+            result = rawFallback,
+            sideToMove = sideToMove,
+            confidenceThreshold = confidenceThreshold,
+            orientationMode = orientationMode,
+            ignoreRegions = ignoreRegions,
+            enableBoxRefinement = enableBoxRefinement,
+            refinementBudgetMs = refinementBudgetMs
+        )
+        val fallback = refinedFallback?.let {
             enrichWithBoardMetrics(
                 gray = gray,
                 result = it,
@@ -364,9 +491,38 @@ class ChessBoardRecognizer(
                 lockedAreaBoardness = lockedAreaBoardness,
                 lockMode = lockMode,
                 frameWidth = gray.width,
-                frameHeight = gray.height
+                frameHeight = gray.height,
+                refinement = fbRefinement
             )
         )
+    }
+
+    private fun maybeRefine(
+        gray: GrayImage,
+        result: RecognitionResult?,
+        sideToMove: FenPosition.Side,
+        confidenceThreshold: Float,
+        orientationMode: OrientationMode,
+        ignoreRegions: List<BoardIgnoreRegion>,
+        enableBoxRefinement: Boolean,
+        refinementBudgetMs: Long
+    ): Pair<RecognitionResult?, BoxRefinementReport> {
+        if (result == null || !enableBoxRefinement || !BoardBoxRefiner.shouldRefine(result, confidenceThreshold)) {
+            return result to BoxRefinementReport()
+        }
+        val refined = BoardBoxRefiner.refine(
+            gray = gray,
+            initialCorners = result.corners,
+            initialResult = result,
+            classifier = classifier,
+            sideToMove = sideToMove,
+            confidenceThreshold = confidenceThreshold,
+            orientationMode = orientationMode,
+            ignoreRegions = ignoreRegions,
+            timeBudgetMs = refinementBudgetMs,
+            clockMs = clockMs
+        )
+        return (refined.result ?: result) to refined.report
     }
 
     private fun enrichWithBoardMetrics(
