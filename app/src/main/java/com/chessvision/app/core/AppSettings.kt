@@ -59,6 +59,7 @@ data class AppSettings(
     val orientationMode: OrientationMode = OrientationMode.AUTO,
     val cpuUsageMode: CpuUsageMode = CpuUsageMode.BALANCED,
     val turnMode: TurnMode = TurnMode.AUTO,
+    val autoAnalysisEnabled: Boolean = DEFAULT_AUTO_ANALYSIS_ENABLED,
     val saveDebugFrames: Boolean = false
 ) {
     val effectiveIntervalMs: Long
@@ -84,6 +85,8 @@ data class AppSettings(
         const val MIN_ENGINE_THREADS = 1
         const val MAX_ENGINE_THREADS = 4
         const val DEFAULT_ENGINE_THREADS = 2
+
+        const val DEFAULT_AUTO_ANALYSIS_ENABLED = true
     }
 }
 
@@ -121,6 +124,10 @@ class AppSettingsRepository(context: Context) {
         val orientName = prefs.getString(KEY_ORIENTATION_MODE, OrientationMode.AUTO.name)
         val cpuName = prefs.getString(KEY_CPU_USAGE_MODE, CpuUsageMode.BALANCED.name)
         val turnName = prefs.getString(KEY_TURN_MODE, TurnMode.AUTO.name)
+        val autoAnalysis = prefs.getBoolean(
+            KEY_AUTO_ANALYSIS_ENABLED,
+            AppSettings.DEFAULT_AUTO_ANALYSIS_ENABLED
+        )
         val saveDebug = prefs.getBoolean(KEY_SAVE_DEBUG_FRAMES, false)
 
         return sanitize(
@@ -136,6 +143,7 @@ class AppSettingsRepository(context: Context) {
                     ?: CpuUsageMode.BALANCED,
                 turnMode = TurnMode.entries.firstOrNull { it.name == turnName }
                     ?: TurnMode.AUTO,
+                autoAnalysisEnabled = autoAnalysis,
                 saveDebugFrames = saveDebug
             )
         )
@@ -151,6 +159,7 @@ class AppSettingsRepository(context: Context) {
             .putString(KEY_ORIENTATION_MODE, value.orientationMode.name)
             .putString(KEY_CPU_USAGE_MODE, value.cpuUsageMode.name)
             .putString(KEY_TURN_MODE, value.turnMode.name)
+            .putBoolean(KEY_AUTO_ANALYSIS_ENABLED, value.autoAnalysisEnabled)
             .putBoolean(KEY_SAVE_DEBUG_FRAMES, value.saveDebugFrames)
             .apply()
     }
@@ -190,6 +199,7 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_ORIENTATION_MODE = "orientation_mode"
         private const val KEY_CPU_USAGE_MODE = "cpu_usage_mode"
         private const val KEY_TURN_MODE = "turn_mode"
+        private const val KEY_AUTO_ANALYSIS_ENABLED = "auto_analysis_enabled"
         private const val KEY_SAVE_DEBUG_FRAMES = "save_debug_frames"
     }
 }

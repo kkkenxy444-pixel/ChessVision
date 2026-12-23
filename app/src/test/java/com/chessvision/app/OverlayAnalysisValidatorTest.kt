@@ -92,12 +92,40 @@ class OverlayAnalysisValidatorTest {
     }
 
     @Test
-    fun `app settings defaults to automatic turn mode and supports manual overrides`() {
+    fun `app settings defaults to automatic turn and automatic overlay mode`() {
         val defaults = AppSettings()
         assertEquals(TurnMode.AUTO, defaults.turnMode)
+        assertTrue(defaults.autoAnalysisEnabled)
 
-        val blackTurn = defaults.copy(turnMode = TurnMode.BLACK)
+        val blackTurn = defaults.copy(turnMode = TurnMode.BLACK, autoAnalysisEnabled = false)
         assertEquals(TurnMode.BLACK, blackTurn.turnMode)
+        assertFalse(blackTurn.autoAnalysisEnabled)
+    }
+
+    @Test
+    fun `rejected outcome distinguishes missing board from detected invalid board`() {
+        val missing = OverlayAnalysisValidator.validate(null) as OverlayValidationOutcome.Rejected
+        assertFalse(missing.boardDetected)
+
+        val empty = OverlayAnalysisValidator.validate(
+            sampleValidRecognition().copy(
+                plausible = false,
+                reliable = false,
+                needsReview = true,
+                validationIssues = listOf(RecognitionIssue.EMPTY_BOARD)
+            )
+        ) as OverlayValidationOutcome.Rejected
+        assertFalse(empty.boardDetected)
+
+        val lowConf = OverlayAnalysisValidator.validate(
+            sampleValidRecognition().copy(
+                reliable = false,
+                needsReview = true,
+                minConfidence = 0.55f,
+                validationIssues = listOf(RecognitionIssue.LOW_CONFIDENCE)
+            )
+        ) as OverlayValidationOutcome.Rejected
+        assertTrue(lowConf.boardDetected)
     }
 
     @Test

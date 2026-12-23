@@ -53,6 +53,34 @@ fun SettingsDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                // Automatic Analysis Mode Toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Mode Otomatis",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Text(
+                            text = "Otomatis deteksi langkah & tampilkan panah tanpa tap bubble",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.autoAnalysisEnabled,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings { it.copy(autoAnalysisEnabled = enabled) }
+                        }
+                    )
+                }
+
                 // Recognition Interval
                 SettingSlider(
                     title = "Recognition Interval",

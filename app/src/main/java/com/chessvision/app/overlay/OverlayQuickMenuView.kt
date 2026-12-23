@@ -20,6 +20,7 @@ import kotlin.math.roundToInt
  */
 class OverlayQuickMenuView(
     context: Context,
+    private val onToggleAutoMode: () -> Unit,
     private val onFlipOrientation: () -> Unit,
     private val onSelectTurnMode: (TurnMode) -> Unit,
     private val onClearArrows: () -> Unit,
@@ -27,6 +28,7 @@ class OverlayQuickMenuView(
 ) : LinearLayout(context) {
 
     private val density = resources.displayMetrics.density
+    private val autoModeButton: TextView
     private val orientationButton: TextView
     private val turnButtons: Map<TurnMode, TextView>
     private val clearArrowsButton: TextView
@@ -53,6 +55,7 @@ class OverlayQuickMenuView(
         }
         addView(titleView)
 
+        autoModeButton = createMenuItem("") { onToggleAutoMode() }
         orientationButton = createMenuItem("") { onFlipOrientation() }
 
         val turnLabelView = TextView(context).apply {
@@ -92,6 +95,8 @@ class OverlayQuickMenuView(
             onCloseOverlay()
         }
 
+        addView(autoModeButton)
+        addView(createDivider())
         addView(orientationButton)
         addView(createDivider())
         addView(turnLabelView)
@@ -103,11 +108,25 @@ class OverlayQuickMenuView(
     }
 
     fun updateState(
+        autoModeEnabled: Boolean,
         orientationMode: OrientationMode,
         effectiveOrientation: BoardOrientation,
         turnMode: TurnMode,
         arrowsVisible: Boolean
     ) {
+        autoModeButton.text = if (autoModeEnabled) {
+            "Mode Otomatis: Aktif"
+        } else {
+            "Mode Otomatis: Nonaktif"
+        }
+        autoModeButton.setTextColor(
+            if (autoModeEnabled) Color.rgb(74, 222, 128) else Color.rgb(180, 189, 200)
+        )
+        autoModeButton.setTypeface(
+            Typeface.DEFAULT,
+            if (autoModeEnabled) Typeface.BOLD else Typeface.NORMAL
+        )
+
         val orientLabel = when (orientationMode) {
             OrientationMode.AUTO -> if (effectiveOrientation == BoardOrientation.WHITE_BOTTOM) {
                 "Auto (Putih)"

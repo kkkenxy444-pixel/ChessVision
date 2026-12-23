@@ -28,7 +28,8 @@ class FloatingBubbleView(
     private val onTap: () -> Unit,
     private val onLongPress: () -> Unit,
     private val onDragStart: () -> Unit,
-    private val onDragBy: (dx: Int, dy: Int) -> Unit
+    private val onDragBy: (dx: Int, dy: Int) -> Unit,
+    private val onDragEnd: () -> Unit = {}
 ) : View(context) {
 
     private val density = resources.displayMetrics.density
@@ -42,6 +43,8 @@ class FloatingBubbleView(
     private var hasArrowsVisible: Boolean = false
     private var sideToMove: FenPosition.Side = FenPosition.Side.WHITE
     private var turnMode: TurnMode = TurnMode.AUTO
+    private var autoModeEnabled: Boolean = true
+    private var waitingForOpponent: Boolean = false
 
     private var downRawX = 0f
     private var downRawY = 0f
@@ -118,16 +121,22 @@ class FloatingBubbleView(
         analyzing: Boolean,
         arrowsVisible: Boolean,
         turn: FenPosition.Side,
-        mode: TurnMode
+        mode: TurnMode,
+        autoMode: Boolean = autoModeEnabled,
+        waitingOpponent: Boolean = waitingForOpponent
     ) {
         isAnalyzing = analyzing
         hasArrowsVisible = arrowsVisible
         sideToMove = turn
         turnMode = mode
+        autoModeEnabled = autoMode
+        waitingForOpponent = waitingOpponent
         ringPaint.color = when {
             isAnalyzing -> COLOR_ANALYZING_AMBER
             hasArrowsVisible -> COLOR_ACTIVE_BLUE
-            else -> COLOR_READY_GREEN
+            autoModeEnabled && waitingForOpponent -> COLOR_WAITING_CYAN
+            autoModeEnabled -> COLOR_READY_GREEN
+            else -> COLOR_MANUAL_SLATE
         }
         invalidate()
     }
@@ -164,15 +173,27 @@ class FloatingBubbleView(
         canvas.drawCircle(dotCx, dotCy, dotRadius, turnFillPaint)
         canvas.drawCircle(dotCx, dotCy, dotRadius, turnBorderPaint)
 
-        // Compact bottom label displaying active turn / mode.
-        val pillText = when (turnMode) {
-            TurnMode.AUTO -> if (hasArrowsVisible) {
-                if (sideToMove == FenPosition.Side.WHITE) "Auto·Putih" else "Auto·Hitam"
-            } else {
-                "Auto"
+        // Compact bottom label displaying active mode / turn state.
+        val pillText = when {
+            autoModeEnabled && waitingForOpponent -> "Lawan"
+            autoModeEnabled -> when (turnMode) {
+                TurnMode.AUTO -> if (hasArrowsVisible) {
+                    if (sideToMove == FenPosition.Side.WHITE) "Auto·Putih" else "Auto·Hitam"
+                } else {
+                    "Auto"
+                }
+                TurnMode.WHITE -> "Auto·Putih"
+                TurnMode.BLACK -> "Auto·Hitam"
             }
-            TurnMode.WHITE -> "Putih"
-            TurnMode.BLACK -> "Hitam"
+            else -> when (turnMode) {
+                TurnMode.AUTO -> if (hasArrowsVisible) {
+                    if (sideToMove == FenPosition.Side.WHITE) "Putih" else "Hitam"
+                } else {
+                    "Manual"
+                }
+                TurnMode.WHITE -> "Putih"
+                TurnMode.BLACK -> "Hitam"
+            }
         }
         val textW = labelTextPaint.measureText(pillText)
         val lfm = labelTextPaint.fontMetrics
@@ -217,7 +238,11 @@ class FloatingBubbleView(
             }
             MotionEvent.ACTION_UP -> {
                 mainHandler.removeCallbacks(longPressRunnable)
-                if (!isDragging && !longPressFired) {
+                val wasDragging = isDragging
+                isDragging = false
+                if (wasDragging) {
+                    onDragEnd()
+                } else if (!longPressFired) {
                     performClick()
                     onTap()
                 }
@@ -225,6 +250,10 @@ class FloatingBubbleView(
             }
             MotionEvent.ACTION_CANCEL -> {
                 mainHandler.removeCallbacks(longPressRunnable)
+                if (isDragging) {
+                    isDragging = false
+                    onDragEnd()
+                }
                 return true
             }
         }
@@ -233,6 +262,10 @@ class FloatingBubbleView(
 
     override fun onDetachedFromWindow() {
         mainHandler.removeCallbacks(longPressRunnable)
+        if (isDragging) {
+            isDragging = false
+            onDragEnd()
+        }
         super.onDetachedFromWindow()
     }
 
@@ -244,5 +277,7 @@ class FloatingBubbleView(
         private val COLOR_READY_GREEN = Color.rgb(74, 222, 128)
         private val COLOR_ACTIVE_BLUE = Color.rgb(59, 130, 246)
         private val COLOR_ANALYZING_AMBER = Color.rgb(245, 158, 11)
+        private val COLOR_WAITING_CYAN = Color.rgb(56, 189, 248)
+        private val COLOR_MANUAL_SLATE = Color.rgb(148, 163, 184)
     }
 }

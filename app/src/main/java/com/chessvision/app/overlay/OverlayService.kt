@@ -27,6 +27,7 @@ import com.chessvision.app.MainActivity
 import com.chessvision.app.R
 import com.chessvision.app.capture.CapturePermissionState
 import com.chessvision.app.capture.CaptureState
+import com.chessvision.app.capture.CapturedFrame
 import com.chessvision.app.core.AppSettings
 import com.chessvision.app.core.AppSettingsRepository
 import com.chessvision.app.core.BoardOrientation
@@ -36,6 +37,7 @@ import com.chessvision.app.core.TurnMode
 import com.chessvision.app.engine.ChessEngine
 import com.chessvision.app.engine.EngineStatus
 import com.chessvision.app.engine.MoveCandidate
+import com.chessvision.app.recognition.BoardCorners
 import com.chessvision.app.recognition.RecognitionResult
 import com.chessvision.app.runtime.ChessVisionRuntime
 import kotlinx.coroutines.CancellationException
@@ -50,18 +52,20 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Foreground service managing the floating bubble, quick-action menu, and touch-transparent
- * full-screen move arrow overlay above other chess apps.
+ * Foreground service managing the floating bubble, quick-action menu, touch-transparent
+ * full-screen move arrow overlay, and turn-aware automatic board analysis above other chess apps.
  */
 class OverlayService : Service() {
 
@@ -72,8 +76,10 @@ class OverlayService : Service() {
     private var runtimeAcquired = false
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var analysisJob: Job? = null
+    private var autoMonitorJob: Job? = null
     private var prewarmJob: Job? = null
     private var settingsObserverJob: Job? = null
+    private var captureObserverJob: Job? = null
 
     private var arrowsView: MoveArrowsOverlayView? = null
     private var bubbleView: FloatingBubbleView? = null
@@ -84,13 +90,28 @@ class OverlayService : Service() {
 
     private var dragOriginX: Int = 0
     private var dragOriginY: Int = 0
+    private var isDraggingBubble: Boolean = false
 
     private var isAnalyzing: Boolean = false
+    private var isRecognizing: Boolean = false
     private var activeAnalysisRunId: Long = 0L
     private var lastDetectedOrientation: BoardOrientation = BoardOrientation.WHITE_BOTTOM
     private var lastResolvedSide: FenPosition.Side = FenPosition.Side.WHITE
     private var currentOverlayData: MoveOverlayData? = null
     private var displayListener: DisplayManager.DisplayListener? = null
+
+    private val autoCoordinator = AutoOverlayCoordinator()
+    private var visualBaseline: BoardVisualFingerprint? = null
+    private var lastCleanBoardFingerprint: BoardVisualFingerprint? = null
+    private var baselineNeedsRefresh: Boolean = true
+    private var needsImmediateAutoScan: Boolean = true
+    private var lastOverlayUiChangeMs: Long = 0L
+    private var overlayUiEpoch: Long = 0L
+
+    private var lastObservedCaptureState: CaptureState = CaptureState.IDLE
+    private var lastObservedAutoEnabled: Boolean? = null
+    private var lastObservedOrientationMode: OrientationMode? = null
+    private var lastObservedTurnMode: TurnMode? = null
 
     private val visibilityTarget = object : OverlayVisibilityTarget {
         override var isBubbleVisible: Boolean
@@ -126,9 +147,59 @@ class OverlayService : Service() {
         runtime = ChessVisionRuntime.acquire(applicationContext)
         runtimeAcquired = true
         settingsRepository = runtime.settingsRepository
+        lastObservedCaptureState = runtime.captureController.state()
 
         settingsObserverJob = serviceScope.launch {
-            settingsRepository.settings.collect {
+            settingsRepository.settings.collect { settings ->
+                val autoToggled = lastObservedAutoEnabled != null &&
+                    lastObservedAutoEnabled != settings.autoAnalysisEnabled
+                val orientationChanged = lastObservedOrientationMode != null &&
+                    lastObservedOrientationMode != settings.orientationMode
+                val turnChanged = lastObservedTurnMode != null &&
+                    lastObservedTurnMode != settings.turnMode
+
+                lastObservedAutoEnabled = settings.autoAnalysisEnabled
+                lastObservedOrientationMode = settings.orientationMode
+                lastObservedTurnMode = settings.turnMode
+
+                if (orientationChanged || turnChanged || (autoToggled && settings.autoAnalysisEnabled)) {
+                    autoCoordinator.reset()
+                    if (settings.autoAnalysisEnabled) {
+                        requestAutoRescan()
+                    }
+                } else if (autoToggled && !settings.autoAnalysisEnabled) {
+                    autoCoordinator.onManualTapStarted()
+                }
+
+                syncAutoMonitorState()
+                syncUiState()
+            }
+        }
+
+        captureObserverJob = serviceScope.launch {
+            runtime.captureController.captureState.collect { state ->
+                val previousState = lastObservedCaptureState
+                lastObservedCaptureState = state
+
+                if (state == CaptureState.ACTIVE) {
+                    if (settingsRepository.settings.value.autoAnalysisEnabled) {
+                        requestAutoRescan()
+                    }
+                    syncAutoMonitorState()
+                } else {
+                    syncAutoMonitorState()
+                    if (previousState == CaptureState.ACTIVE &&
+                        bubbleView != null &&
+                        (state == CaptureState.STOPPED_BY_SYSTEM || state == CaptureState.ERROR)
+                    ) {
+                        cancelActiveAnalysis()
+                        autoCoordinator.reset()
+                        clearArrows(prepareFrame = false)
+                        if (settingsRepository.settings.value.autoAnalysisEnabled) {
+                            showShortToast("Rekam layar berhenti. Tap bubble untuk aktifkan lagi.")
+                        }
+                    }
+                }
                 syncUiState()
             }
         }
@@ -165,6 +236,7 @@ class OverlayService : Service() {
                 }
                 _isRunning.value = true
                 startPrewarmInBackground()
+                syncAutoMonitorState()
                 return START_NOT_STICKY
             }
             else -> {
@@ -178,13 +250,16 @@ class OverlayService : Service() {
         super.onConfigurationChanged(newConfig)
         reclampBubbleToScreen()
         dismissQuickMenu()
+        markOverlayUiChanged()
     }
 
     override fun onDestroy() {
         activeAnalysisRunId++
+        autoMonitorJob?.cancel()
         prewarmJob?.cancel()
         analysisJob?.cancel()
         settingsObserverJob?.cancel()
+        captureObserverJob?.cancel()
         serviceScope.cancel()
         unregisterDisplayListener()
         detachAllOverlayWindows()
@@ -261,6 +336,7 @@ class OverlayService : Service() {
                 }
             },
             onDragBy = { dx, dy ->
+                isDraggingBubble = true
                 val lp = bubbleParams ?: return@FloatingBubbleView
                 val targetView = bubbleView ?: return@FloatingBubbleView
                 val (w, h) = currentScreenSize()
@@ -277,6 +353,10 @@ class OverlayService : Service() {
                 lp.x = clamped.x
                 lp.y = clamped.y
                 runCatching { windowManager.updateViewLayout(targetView, lp) }
+            },
+            onDragEnd = {
+                isDraggingBubble = false
+                markOverlayUiChanged()
             }
         )
 
@@ -318,19 +398,272 @@ class OverlayService : Service() {
             }
         }
 
+        launchAnalysis(isAutoTrigger = false)
+    }
+
+    private fun cancelActiveAnalysis() {
+        activeAnalysisRunId++
+        analysisJob?.cancel()
+        analysisJob = null
+        isRecognizing = false
+        isAnalyzing = false
+        syncUiState()
+    }
+
+    private fun launchAnalysis(isAutoTrigger: Boolean) {
         val previousJob = analysisJob
         val runId = ++activeAnalysisRunId
+        isRecognizing = true
+        visualBaseline = null
+        baselineNeedsRefresh = true
+        overlayUiEpoch++
         analysisJob = serviceScope.launch {
             previousJob?.cancelAndJoin()
-            performTapAnalysis(runId)
+            performAnalysis(runId = runId, isAutoTrigger = isAutoTrigger)
         }
     }
 
-    private suspend fun performTapAnalysis(runId: Long) {
-        currentOverlayData = null
-        arrowsView?.clear()
-        arrowsView?.visibility = View.INVISIBLE
+    private fun syncAutoMonitorState() {
+        val shouldRun = bubbleView != null &&
+            settingsRepository.settings.value.autoAnalysisEnabled &&
+            runtime.captureController.state() == CaptureState.ACTIVE
+
+        if (shouldRun) {
+            if (autoMonitorJob?.isActive != true) {
+                needsImmediateAutoScan = true
+                baselineNeedsRefresh = true
+                visualBaseline = null
+                autoMonitorJob = serviceScope.launch {
+                    runAutoMonitorLoop()
+                }
+            }
+        } else {
+            autoMonitorJob?.cancel()
+            autoMonitorJob = null
+        }
+    }
+
+    private fun requestAutoRescan() {
+        needsImmediateAutoScan = true
+        baselineNeedsRefresh = true
+        visualBaseline = null
+        lastCleanBoardFingerprint = null
+    }
+
+    private fun markOverlayUiChanged(prepareFrame: Boolean = true) {
+        overlayUiEpoch++
+        lastOverlayUiChangeMs = SystemClock.elapsedRealtime()
+        baselineNeedsRefresh = true
+        if (prepareFrame && !isRecognizing && runtime.captureController.state() == CaptureState.ACTIVE) {
+            runtime.captureController.prepareFreshFrame(discardCached = true)
+        }
+    }
+
+    private suspend fun runAutoMonitorLoop() {
+        var lastAutoScanTriggeredMs = 0L
+
+        while (coroutineContext.isActive) {
+            val settings = settingsRepository.settings.value
+            if (!settings.autoAnalysisEnabled) break
+
+            val capture = runtime.captureController
+            if (capture.state() != CaptureState.ACTIVE) break
+
+            if (isDraggingBubble || quickMenuView != null) {
+                baselineNeedsRefresh = true
+                delay(AUTO_PAUSE_POLL_MS)
+                continue
+            }
+
+            if (runtime.modelError.value != null) {
+                delay(AUTO_ERROR_BACKOFF_MS)
+                continue
+            }
+
+            if (isRecognizing || (analysisJob?.isActive == true && arrowsView?.visibility != View.VISIBLE)) {
+                delay(AUTO_BUSY_POLL_MS)
+                continue
+            }
+
+            if (needsImmediateAutoScan) {
+                if (analysisJob?.isActive == true) {
+                    delay(AUTO_BUSY_POLL_MS)
+                    continue
+                }
+                delay(INITIAL_AUTO_SCAN_DELAY_MS)
+                if (isDraggingBubble || quickMenuView != null || isRecognizing) {
+                    continue
+                }
+                needsImmediateAutoScan = false
+                lastAutoScanTriggeredMs = SystemClock.elapsedRealtime()
+                launchAnalysis(isAutoTrigger = true)
+                continue
+            }
+
+            if (baselineNeedsRefresh || visualBaseline == null) {
+                val elapsedSinceChange = SystemClock.elapsedRealtime() - lastOverlayUiChangeMs
+                if (elapsedSinceChange < BASELINE_SETTLE_MS) {
+                    delay(BASELINE_SETTLE_MS - elapsedSinceChange)
+                    continue
+                }
+                val capturedBaseline = captureVisualBaseline(
+                    region = autoCoordinator.lastConfirmedCorners,
+                    allowCleanFallback = arrowsView?.visibility != View.VISIBLE
+                )
+                if (capturedBaseline != null) {
+                    visualBaseline = capturedBaseline
+                    baselineNeedsRefresh = false
+                } else {
+                    delay(AUTO_PAUSE_POLL_MS)
+                }
+                continue
+            }
+
+            val watchPollMs = (settings.effectiveIntervalMs / 2L)
+                .coerceIn(MIN_WATCH_POLL_MS, MAX_WATCH_POLL_MS)
+            delay(watchPollMs)
+
+            if (isDraggingBubble || quickMenuView != null || isRecognizing || baselineNeedsRefresh) {
+                continue
+            }
+            if (capture.state() != CaptureState.ACTIVE) break
+
+            val watchEpoch = overlayUiEpoch
+            val watchRegion = autoCoordinator.lastConfirmedCorners
+            val peekFrame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
+                ?: continue
+            val currentFp = peekFrame.consume { bitmap ->
+                BoardVisualFingerprint.extractFromBitmap(bitmap, watchRegion)
+            } ?: continue
+
+            if (overlayUiEpoch != watchEpoch || baselineNeedsRefresh) {
+                continue
+            }
+
+            if (!BoardVisualFingerprint.hasChanged(visualBaseline, currentFp)) {
+                continue
+            }
+
+            val settledFp = awaitVisualStability(
+                initialFingerprint = currentFp,
+                region = watchRegion,
+                expectedEpoch = watchEpoch
+            ) ?: continue
+
+            if (overlayUiEpoch != watchEpoch || baselineNeedsRefresh) {
+                continue
+            }
+
+            // Screen returned to baseline (e.g., piece picked up and placed back on same square).
+            if (!BoardVisualFingerprint.hasChanged(visualBaseline, settledFp)) {
+                visualBaseline = settledFp
+                continue
+            }
+
+            val minCooldownMs = settings.effectiveIntervalMs.coerceIn(
+                MIN_AUTO_SCAN_COOLDOWN_MS,
+                MAX_AUTO_SCAN_COOLDOWN_MS
+            )
+            val sinceLastScan = SystemClock.elapsedRealtime() - lastAutoScanTriggeredMs
+            if (sinceLastScan < minCooldownMs) {
+                delay(minCooldownMs - sinceLastScan)
+            }
+
+            if (isDraggingBubble || quickMenuView != null || isRecognizing ||
+                overlayUiEpoch != watchEpoch || baselineNeedsRefresh
+            ) {
+                continue
+            }
+
+            lastAutoScanTriggeredMs = SystemClock.elapsedRealtime()
+            launchAnalysis(isAutoTrigger = true)
+        }
+    }
+
+    private suspend fun captureVisualBaseline(
+        region: BoardCorners?,
+        allowCleanFallback: Boolean
+    ): BoardVisualFingerprint? {
+        val epoch = overlayUiEpoch
+        val capture = runtime.captureController
+        if (capture.state() != CaptureState.ACTIVE) return null
+
+        awaitDisplayFrames(FRAMES_BEFORE_CAPTURE)
+        delay(CAPTURE_SETTLE_MS)
+        if (overlayUiEpoch != epoch || isRecognizing) return null
+
+        var frame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
+        if (frame == null) {
+            withTimeoutOrNull(BASELINE_FRAME_WAIT_MS) {
+                capture.frameNotifications.first()
+            }
+            if (overlayUiEpoch != epoch || isRecognizing) return null
+            frame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
+        }
+
+        if (frame != null) {
+            return frame.consume { bitmap ->
+                BoardVisualFingerprint.extractFromBitmap(bitmap, region)
+            }
+        }
+
+        if (allowCleanFallback) {
+            val fallback = lastCleanBoardFingerprint
+            if (fallback != null && (region == null || fallback.region == region)) {
+                return fallback
+            }
+        }
+        return null
+    }
+
+    private suspend fun awaitVisualStability(
+        initialFingerprint: BoardVisualFingerprint,
+        region: BoardCorners?,
+        expectedEpoch: Long
+    ): BoardVisualFingerprint? {
+        val capture = runtime.captureController
+        var latestFp = initialFingerprint
+
+        repeat(MAX_VISUAL_SETTLE_STEPS) {
+            if (isDraggingBubble || quickMenuView != null || isRecognizing ||
+                overlayUiEpoch != expectedEpoch || capture.state() != CaptureState.ACTIVE
+            ) {
+                return null
+            }
+
+            capture.prepareFreshFrame(discardCached = false)
+            delay(AUTO_STABILITY_DELAY_MS)
+
+            if (isDraggingBubble || quickMenuView != null || isRecognizing ||
+                overlayUiEpoch != expectedEpoch || capture.state() != CaptureState.ACTIVE
+            ) {
+                return null
+            }
+
+            val nextFrame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
+                ?: return latestFp
+            val nextFp = nextFrame.consume { bitmap ->
+                BoardVisualFingerprint.extractFromBitmap(bitmap, region)
+            } ?: return latestFp
+
+            if (!BoardVisualFingerprint.hasChanged(latestFp, nextFp)) {
+                return nextFp
+            }
+            latestFp = nextFp
+        }
+        return latestFp
+    }
+
+    private suspend fun performAnalysis(runId: Long, isAutoTrigger: Boolean) {
+        val preservedOverlayData = if (isAutoTrigger) currentOverlayData else null
+        if (!isAutoTrigger) {
+            autoCoordinator.onManualTapStarted()
+            currentOverlayData = null
+            arrowsView?.clear()
+            arrowsView?.visibility = View.INVISIBLE
+        }
         isAnalyzing = true
+        isRecognizing = true
         syncUiState()
 
         val timing = OverlayTimingTracker { SystemClock.elapsedRealtime() }
@@ -339,7 +672,7 @@ class OverlayService : Service() {
         var finishedTiming: TapAnalysisTiming? = null
 
         try {
-            val outcome = OverlayCaptureVisibilityHelper.withOverlaysHiddenForCapture(visibilityTarget) {
+            val outcome = try {
                 OverlayAnalysisValidator.executeWithSingleRetry { attemptIndex ->
                     if (attemptIndex > 0) {
                         timing.markRetryUsed()
@@ -348,22 +681,78 @@ class OverlayService : Service() {
                         settings = settings,
                         discardCached = attemptIndex == 0,
                         isFinalAttempt = attemptIndex > 0,
+                        isAutoTrigger = isAutoTrigger,
                         timing = timing
                     )
                 }
+            } finally {
+                if (runId == activeAnalysisRunId) {
+                    isRecognizing = false
+                }
             }
+
+            if (runId != activeAnalysisRunId) {
+                outcomeLabel = "superseded"
+                return
+            }
+
             if (outcome == null) {
                 outcomeLabel = "no_frame"
+                if (isAutoTrigger) {
+                    restoreOverlayData(preservedOverlayData)
+                }
                 return
             }
 
             val validRec = when (outcome) {
                 is OverlayValidationOutcome.Rejected -> {
-                    outcomeLabel = "rejected"
-                    showShortToast(outcome.message)
+                    outcomeLabel = if (isAutoTrigger) "auto_rejected" else "rejected"
+                    if (isAutoTrigger) {
+                        when (autoCoordinator.onRejectedRecognition(
+                            boardDetected = outcome.boardDetected,
+                            nowMs = SystemClock.elapsedRealtime()
+                        )) {
+                            AutoRejectionAction.KEEP_EXISTING -> {
+                                restoreOverlayData(preservedOverlayData)
+                            }
+                            AutoRejectionAction.CLEAR_ARROWS_KEEP_HISTORY,
+                            AutoRejectionAction.CLEAR_ARROWS_AND_RESET -> {
+                                clearArrows(prepareFrame = preservedOverlayData != null)
+                            }
+                        }
+                    } else {
+                        showShortToast(outcome.message)
+                    }
                     return
                 }
                 is OverlayValidationOutcome.Valid -> outcome.recognition
+            }
+
+            if (isAutoTrigger) {
+                when (autoCoordinator.onValidRecognition(
+                    recognition = validRec,
+                    turnMode = settings.turnMode,
+                    nowMs = SystemClock.elapsedRealtime()
+                )) {
+                    AutoOverlayAction.KeepExisting -> {
+                        outcomeLabel = "auto_unchanged"
+                        restoreOverlayData(preservedOverlayData)
+                        return
+                    }
+                    AutoOverlayAction.IgnoreGlitch -> {
+                        outcomeLabel = "auto_glitch"
+                        restoreOverlayData(preservedOverlayData)
+                        return
+                    }
+                    is AutoOverlayAction.WaitForOpponent -> {
+                        outcomeLabel = "auto_wait_opponent"
+                        lastDetectedOrientation = validRec.orientation
+                        lastResolvedSide = validRec.fen.sideToMove
+                        clearArrows(prepareFrame = preservedOverlayData != null)
+                        return
+                    }
+                    is AutoOverlayAction.Analyze -> Unit
+                }
             }
 
             lastDetectedOrientation = validRec.orientation
@@ -371,10 +760,16 @@ class OverlayService : Service() {
             syncUiState()
 
             val engineInitStartMs = SystemClock.elapsedRealtime()
-            val engineReady = ensureEngineReady(settings.engineThreads)
+            val engineReady = ensureEngineReady(
+                threads = settings.engineThreads,
+                showErrorToast = !isAutoTrigger
+            )
             timing.addEngineInitMs(SystemClock.elapsedRealtime() - engineInitStartMs)
             if (!engineReady) {
                 outcomeLabel = "engine_not_ready"
+                if (isAutoTrigger) {
+                    markOverlayUiChanged(prepareFrame = false)
+                }
                 return
             }
 
@@ -415,7 +810,11 @@ class OverlayService : Service() {
                 val candidates = analysis.candidates.take(MoveArrowsOverlayView.MAX_VISIBLE_CANDIDATES)
                 if (candidates.isEmpty()) {
                     outcomeLabel = "no_legal_moves"
-                    showShortToast("Tidak ada langkah legal pada posisi ini.")
+                    clearArrows(prepareFrame = preservedOverlayData != null)
+                    autoCoordinator.markAnalysisDisplayed(validRec)
+                    if (!isAutoTrigger) {
+                        showShortToast("Tidak ada langkah legal pada posisi ini.")
+                    }
                     return@onSuccess
                 }
 
@@ -425,12 +824,13 @@ class OverlayService : Service() {
                     screenWidth = screenW,
                     screenHeight = screenH
                 )
-                outcomeLabel = "success"
+                autoCoordinator.markAnalysisDisplayed(validRec)
+                outcomeLabel = if (isAutoTrigger) "auto_success" else "success"
                 val snapshot = timing.finish(outcomeLabel)
                 finishedTiming = snapshot
                 if (settings.saveDebugFrames) {
                     showShortToast(snapshot.formatDebugToast())
-                } else {
+                } else if (!isAutoTrigger) {
                     showShortToast(
                         OverlayTurnResolver.formatTurnLabel(validRec.fen.sideToMove, settings.turnMode)
                     )
@@ -438,18 +838,27 @@ class OverlayService : Service() {
             }.onFailure { err ->
                 finalApplied = true
                 outcomeLabel = "engine_error"
-                showShortToast(err.message ?: "Analisis Stockfish gagal.")
+                if (isAutoTrigger) {
+                    clearArrows(prepareFrame = false)
+                } else {
+                    showShortToast(err.message ?: "Analisis Stockfish gagal.")
+                }
             }
         } catch (ce: CancellationException) {
             outcomeLabel = "cancelled"
             throw ce
         } catch (t: Throwable) {
             outcomeLabel = "error"
-            showShortToast(t.message ?: "Gagal menganalisis papan.")
+            if (isAutoTrigger) {
+                markOverlayUiChanged(prepareFrame = false)
+            } else {
+                showShortToast(t.message ?: "Gagal menganalisis papan.")
+            }
         } finally {
             val snapshot = finishedTiming ?: timing.finish(outcomeLabel)
             Log.d(OverlayTimingTracker.LOG_TAG, snapshot.formatLogMessage())
             if (runId == activeAnalysisRunId) {
+                isRecognizing = false
                 isAnalyzing = false
                 syncUiState()
             }
@@ -477,47 +886,79 @@ class OverlayService : Service() {
         currentOverlayData = data
         arrowsView?.setOverlayData(data)
         arrowsView?.visibility = View.VISIBLE
+        markOverlayUiChanged(prepareFrame = true)
         syncUiState()
+    }
+
+    private fun restoreOverlayData(data: MoveOverlayData?) {
+        if (data == null) {
+            clearArrows(prepareFrame = false)
+            return
+        }
+        currentOverlayData = data
+        arrowsView?.setOverlayData(data)
+        arrowsView?.visibility = View.VISIBLE
+        markOverlayUiChanged(prepareFrame = true)
+        syncUiState()
+    }
+
+    private suspend fun acquireCleanFrame(
+        discardCached: Boolean,
+        timing: OverlayTimingTracker
+    ): CapturedFrame? {
+        val frameStartMs = SystemClock.elapsedRealtime()
+        val capture = runtime.captureController
+        val frame = OverlayCaptureVisibilityHelper.withOverlaysHiddenForCapture(visibilityTarget) {
+            capture.prepareFreshFrame(discardCached = discardCached)
+
+            // Wait 2 display frames so bubble, menu, backdrop, and arrows are hidden in SurfaceFlinger.
+            awaitDisplayFrames(FRAMES_BEFORE_CAPTURE)
+            delay(CAPTURE_SETTLE_MS)
+
+            var acquired = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
+            if (acquired == null) {
+                withTimeoutOrNull(FRESH_FRAME_WAIT_MS) {
+                    capture.frameNotifications.first()
+                }
+                acquired = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
+            }
+            acquired
+        }
+        timing.addFrameWaitMs(SystemClock.elapsedRealtime() - frameStartMs)
+        return frame
     }
 
     private suspend fun captureAndRecognizeOnce(
         settings: AppSettings,
         discardCached: Boolean,
         isFinalAttempt: Boolean,
+        isAutoTrigger: Boolean,
         timing: OverlayTimingTracker
     ): OverlayValidationOutcome? {
-        val frameStartMs = SystemClock.elapsedRealtime()
         val capture = runtime.captureController
-        capture.prepareFreshFrame(discardCached = discardCached)
-
-        // Wait 2 display frames so bubble, menu, backdrop, and arrows are hidden in SurfaceFlinger.
-        awaitDisplayFrames(FRAMES_BEFORE_CAPTURE)
-        delay(CAPTURE_SETTLE_MS)
-
-        var frame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
-        if (frame == null) {
-            withTimeoutOrNull(FRESH_FRAME_WAIT_MS) {
-                capture.frameNotifications.first()
-            }
-            frame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
-        }
-        timing.addFrameWaitMs(SystemClock.elapsedRealtime() - frameStartMs)
+        val frame = acquireCleanFrame(discardCached = discardCached, timing = timing)
 
         if (capture.state() != CaptureState.ACTIVE) {
             frame?.bitmap?.let { if (!it.isRecycled) it.recycle() }
-            requestCaptureReconsent(capture.permissionState.value, capture.state())
+            if (!isAutoTrigger) {
+                requestCaptureReconsent(capture.permissionState.value, capture.state())
+            }
             return null
         }
 
         if (frame == null) {
-            showShortToast("Frame layar belum tersedia. Coba tap ulang.")
+            if (!isAutoTrigger) {
+                showShortToast("Frame layar belum tersedia. Coba tap ulang.")
+            }
             return null
         }
 
         val modelErr = runtime.modelError.value
         if (modelErr != null) {
             frame.bitmap.let { if (!it.isRecycled) it.recycle() }
-            showShortToast("Model pengenalan papan error: $modelErr")
+            if (!isAutoTrigger) {
+                showShortToast("Model pengenalan papan error: $modelErr")
+            }
             return null
         }
 
@@ -540,6 +981,10 @@ class OverlayService : Service() {
                     val recognition = rawRecognition?.let {
                         OverlayTurnResolver.applyTurn(it, settings.turnMode)
                     }
+                    lastCleanBoardFingerprint = BoardVisualFingerprint.extractFromBitmap(
+                        bitmap = bitmap,
+                        boardRegion = recognition?.corners
+                    )
                     val outcome = OverlayAnalysisValidator.validate(recognition)
                     timing.addOnnxMs(
                         durationMs = SystemClock.elapsedRealtime() - onnxStartMs,
@@ -548,7 +993,8 @@ class OverlayService : Service() {
                     onnxRecorded = true
                     if (settings.saveDebugFrames &&
                         outcome is OverlayValidationOutcome.Rejected &&
-                        (!outcome.retryable || isFinalAttempt)
+                        (!outcome.retryable || isFinalAttempt) &&
+                        (!isAutoTrigger || outcome.boardDetected)
                     ) {
                         withContext(Dispatchers.IO) {
                             DebugFrameSaver.saveRejectedCapture(
@@ -573,7 +1019,10 @@ class OverlayService : Service() {
         }
     }
 
-    private suspend fun ensureEngineReady(threads: Int): Boolean {
+    private suspend fun ensureEngineReady(
+        threads: Int,
+        showErrorToast: Boolean
+    ): Boolean {
         val engine = runtime.chessEngine
         when (engine.status.value) {
             EngineStatus.READY -> {
@@ -588,7 +1037,9 @@ class OverlayService : Service() {
                     engine.configureThreads(threads)
                     return true
                 }
-                showShortToast("Engine Stockfish masih disiapkan, coba lagi sebentar.")
+                if (showErrorToast) {
+                    showShortToast("Engine Stockfish masih disiapkan, coba lagi sebentar.")
+                }
                 return false
             }
             EngineStatus.OFFLINE,
@@ -597,14 +1048,16 @@ class OverlayService : Service() {
                 if (init.isSuccess && engine.status.value == EngineStatus.READY) {
                     return true
                 }
-                val errMsg = engine.lastError.value ?: init.exceptionOrNull()?.message
-                showShortToast(
-                    if (errMsg.isNullOrBlank()) {
-                        "Engine Stockfish belum siap."
-                    } else {
-                        "Engine Stockfish belum siap: $errMsg"
-                    }
-                )
+                if (showErrorToast) {
+                    val errMsg = engine.lastError.value ?: init.exceptionOrNull()?.message
+                    showShortToast(
+                        if (errMsg.isNullOrBlank()) {
+                            "Engine Stockfish belum siap."
+                        } else {
+                            "Engine Stockfish belum siap: $errMsg"
+                        }
+                    )
+                }
                 return false
             }
         }
@@ -671,6 +1124,10 @@ class OverlayService : Service() {
 
         val menu = OverlayQuickMenuView(
             context = this,
+            onToggleAutoMode = {
+                toggleAutoMode()
+                dismissQuickMenu()
+            },
             onFlipOrientation = {
                 flipOrientation()
                 dismissQuickMenu()
@@ -680,6 +1137,7 @@ class OverlayService : Service() {
                 dismissQuickMenu()
             },
             onClearArrows = {
+                cancelActiveAnalysis()
                 clearArrows()
                 dismissQuickMenu()
             },
@@ -690,6 +1148,7 @@ class OverlayService : Service() {
         )
         val currentSettings = settingsRepository.settings.value
         menu.updateState(
+            autoModeEnabled = currentSettings.autoAnalysisEnabled,
             orientationMode = currentSettings.orientationMode,
             effectiveOrientation = resolveEffectiveOrientation(),
             turnMode = currentSettings.turnMode,
@@ -740,6 +1199,7 @@ class OverlayService : Service() {
     }
 
     private fun dismissQuickMenu() {
+        val wasVisible = quickMenuView != null || menuBackdropView != null
         quickMenuView?.let { menu ->
             runCatching { windowManager.removeViewImmediate(menu) }
         }
@@ -749,6 +1209,25 @@ class OverlayService : Service() {
             runCatching { windowManager.removeViewImmediate(backdrop) }
         }
         menuBackdropView = null
+
+        if (wasVisible) {
+            markOverlayUiChanged()
+        }
+    }
+
+    private fun toggleAutoMode() {
+        val nextEnabled = !settingsRepository.settings.value.autoAnalysisEnabled
+        settingsRepository.update { it.copy(autoAnalysisEnabled = nextEnabled) }
+        if (nextEnabled) {
+            autoCoordinator.reset()
+            requestAutoRescan()
+            showShortToast("Mode Otomatis: Aktif")
+        } else {
+            autoCoordinator.onManualTapStarted()
+            showShortToast("Mode Otomatis: Nonaktif (Tap bubble untuk analisis)")
+        }
+        syncAutoMonitorState()
+        syncUiState()
     }
 
     private fun flipOrientation() {
@@ -766,19 +1245,31 @@ class OverlayService : Service() {
             BoardOrientation.WHITE_BOTTOM
         }
         lastDetectedOrientation = nextOrientation
+        cancelActiveAnalysis()
+        autoCoordinator.reset()
         clearArrows()
         val label = if (nextOrientation == BoardOrientation.BLACK_BOTTOM) {
             "Hitam di bawah"
         } else {
             "Putih di bawah"
         }
-        showShortToast("Orientasi: $label. Tap bubble untuk analisis.")
+        if (settingsRepository.settings.value.autoAnalysisEnabled) {
+            requestAutoRescan()
+            showShortToast("Orientasi: $label")
+        } else {
+            showShortToast("Orientasi: $label. Tap bubble untuk analisis.")
+        }
     }
 
     private fun selectTurnMode(mode: TurnMode) {
         settingsRepository.update { it.copy(turnMode = mode) }
         lastResolvedSide = mode.resolveSide(resolveEffectiveOrientation())
+        cancelActiveAnalysis()
+        autoCoordinator.reset()
         clearArrows()
+        if (settingsRepository.settings.value.autoAnalysisEnabled) {
+            requestAutoRescan()
+        }
         val msg = when (mode) {
             TurnMode.AUTO -> "Giliran: Otomatis (ikuti sisi bawah papan)"
             TurnMode.WHITE -> "Giliran: Putih"
@@ -787,10 +1278,12 @@ class OverlayService : Service() {
         showShortToast(msg)
     }
 
-    private fun clearArrows() {
+    private fun clearArrows(prepareFrame: Boolean = true) {
+        val wasVisible = arrowsView?.visibility == View.VISIBLE || currentOverlayData != null
         currentOverlayData = null
         arrowsView?.clear()
         arrowsView?.visibility = View.INVISIBLE
+        markOverlayUiChanged(prepareFrame = prepareFrame && wasVisible)
         syncUiState()
     }
 
@@ -818,9 +1311,12 @@ class OverlayService : Service() {
             analyzing = isAnalyzing,
             arrowsVisible = arrowsShown,
             turn = effectiveSide,
-            mode = currentSettings.turnMode
+            mode = currentSettings.turnMode,
+            autoMode = currentSettings.autoAnalysisEnabled,
+            waitingOpponent = currentSettings.autoAnalysisEnabled && autoCoordinator.isWaitingForOpponent
         )
         quickMenuView?.updateState(
+            autoModeEnabled = currentSettings.autoAnalysisEnabled,
             orientationMode = currentSettings.orientationMode,
             effectiveOrientation = resolveEffectiveOrientation(),
             turnMode = currentSettings.turnMode,
@@ -922,6 +1418,8 @@ class OverlayService : Service() {
 
     private fun stopOverlayAndSelf() {
         activeAnalysisRunId++
+        autoMonitorJob?.cancel()
+        autoMonitorJob = null
         prewarmJob?.cancel()
         analysisJob?.cancel()
         detachAllOverlayWindows()
@@ -981,6 +1479,18 @@ class OverlayService : Service() {
         private const val FRAMES_BEFORE_CAPTURE = 2
         private const val CAPTURE_SETTLE_MS = 40L
         private const val FRESH_FRAME_WAIT_MS = 650L
+        private const val BASELINE_FRAME_WAIT_MS = 280L
+        private const val BASELINE_SETTLE_MS = 160L
+        private const val INITIAL_AUTO_SCAN_DELAY_MS = 200L
+        private const val AUTO_STABILITY_DELAY_MS = 220L
+        private const val MAX_VISUAL_SETTLE_STEPS = 6
+        private const val MIN_WATCH_POLL_MS = 200L
+        private const val MAX_WATCH_POLL_MS = 750L
+        private const val MIN_AUTO_SCAN_COOLDOWN_MS = 350L
+        private const val MAX_AUTO_SCAN_COOLDOWN_MS = 2_000L
+        private const val AUTO_PAUSE_POLL_MS = 200L
+        private const val AUTO_BUSY_POLL_MS = 100L
+        private const val AUTO_ERROR_BACKOFF_MS = 1_000L
         private const val OVERLAY_MAX_FRAME_AGE_MS = 10_000L
         private const val ENGINE_WAIT_TIMEOUT_MS = 3_000L
 

@@ -11,7 +11,8 @@ sealed interface OverlayValidationOutcome {
     data class Valid(val recognition: RecognitionResult) : OverlayValidationOutcome
     data class Rejected(
         val message: String,
-        val retryable: Boolean = false
+        val retryable: Boolean = false,
+        val boardDetected: Boolean = false
     ) : OverlayValidationOutcome
 }
 
@@ -27,14 +28,16 @@ object OverlayAnalysisValidator {
         if (recognition == null) {
             return OverlayValidationOutcome.Rejected(
                 message = "Papan catur tidak terdeteksi di layar.",
-                retryable = false
+                retryable = false,
+                boardDetected = false
             )
         }
         val issues = recognition.validationIssues
         if (RecognitionIssue.EMPTY_BOARD in issues) {
             return OverlayValidationOutcome.Rejected(
                 message = "Papan terdeteksi kosong.",
-                retryable = false
+                retryable = false,
+                boardDetected = false
             )
         }
         val retryable = isRetryable(issues)
@@ -42,7 +45,8 @@ object OverlayAnalysisValidator {
             val detail = formatIssues(issues)
             return OverlayValidationOutcome.Rejected(
                 message = "Posisi papan tidak valid ($detail).",
-                retryable = retryable
+                retryable = retryable,
+                boardDetected = true
             )
         }
         if (recognition.needsReview || RecognitionIssue.LOW_CONFIDENCE in issues) {
@@ -55,7 +59,8 @@ object OverlayAnalysisValidator {
             }
             return OverlayValidationOutcome.Rejected(
                 message = msg,
-                retryable = retryable
+                retryable = retryable,
+                boardDetected = true
             )
         }
         return OverlayValidationOutcome.Valid(recognition)

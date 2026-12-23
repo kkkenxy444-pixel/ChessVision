@@ -12,6 +12,6 @@
     <string name="overlay_notification_channel_name">Floating Overlay</string>
     <string name="overlay_notification_channel_desc">Keeps floating chess analysis bubble active above other apps</string>
     <string name="overlay_notification_title">ChessVision Overlay Active</string>
-    <string name="overlay_notification_text">Tap bubble to analyze board • Long-press for menu</string>
+    <string name="overlay_notification_text">Auto analysis active • Tap bubble to rescan • Long-press for menu</string>
     <string name="overlay_notification_stop">Close Overlay</string>
 </resources>

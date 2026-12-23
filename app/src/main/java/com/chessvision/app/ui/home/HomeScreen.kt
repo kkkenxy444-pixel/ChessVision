@@ -228,7 +228,7 @@ fun HomeScreen(
                             color = TextSecondary
                         )
                         Text(
-                            text = "3. Tap bubble untuk panah langkah, tahan lama untuk menu.",
+                            text = "3. Panah muncul otomatis saat giliranmu; tap bubble untuk scan ulang, tahan lama untuk menu.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
