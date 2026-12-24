@@ -264,8 +264,8 @@ class ChessBoardRecognizer(
         confidenceThreshold: Float,
         orientationMode: OrientationMode
     ): ScanCandidateResult? {
-        val boxes = firstLookBoxes(gray)
-        if (boxes.isEmpty()) {
+        val corners = BoardDetector.findChessboardCorners(gray)
+        if (corners == null) {
             val blurredOnly = BoardDetector.findBlurredBoardCandidates(gray, emptyList())
             val reads = readAll(gray, blurredOnly)
             val best = mostConfident(reads) ?: return null
@@ -289,10 +289,13 @@ class ChessBoardRecognizer(
             )
         }
 
-        // Evaluate the snapped candidate first; if it is already confident and well-aligned,
-        // avoid a redundant second ONNX pass and expensive blurred second-look passes.
-        val reads = ArrayList<CandidateRead>(boxes.size + 4)
-        val primary = readSingle(gray, boxes.first())
+        // Evaluate the exact Hough-detected corners first; if already confident and well-aligned,
+        // skip snapCorners, a redundant second ONNX pass, and expensive blurred second-look passes.
+        val knownBoxes = ArrayList<BoardCorners>(2)
+        knownBoxes.add(corners)
+        val reads = ArrayList<CandidateRead>(6)
+
+        val primary = readSingle(gray, corners)
         if (primary != null) {
             reads.add(primary)
             if (isSettledFirstLook(gray, primary, frameWidth, frameHeight, confidenceThreshold)) {
@@ -313,8 +316,10 @@ class ChessBoardRecognizer(
             }
         }
 
-        for (i in 1 until boxes.size) {
-            readSingle(gray, boxes[i])?.let { reads.add(it) }
+        val snapped = BoardDetector.snapCorners(gray, corners)
+        if (snapped != corners) {
+            knownBoxes.add(snapped)
+            readSingle(gray, snapped)?.let { reads.add(it) }
         }
 
         val first = mostConfident(reads)
@@ -335,7 +340,7 @@ class ChessBoardRecognizer(
             )
         }
 
-        val blurredBoxes = BoardDetector.findBlurredBoardCandidates(gray, boxes)
+        val blurredBoxes = BoardDetector.findBlurredBoardCandidates(gray, knownBoxes)
         if (blurredBoxes.isNotEmpty()) {
             reads.addAll(readAll(gray, blurredBoxes))
         }
@@ -376,12 +381,6 @@ class ChessBoardRecognizer(
         return boardness >= SETTLED_BOARDNESS ||
             (candidate.prediction.minConfidence >= HIGH_CONFIDENCE_SETTLE_FLOOR &&
                 boardness >= HIGH_CONFIDENCE_MIN_BOARDNESS)
-    }
-
-    private fun firstLookBoxes(gray: GrayImage): List<BoardCorners> {
-        val corners = BoardDetector.findChessboardCorners(gray) ?: return emptyList()
-        val snapped = BoardDetector.snapCorners(gray, corners)
-        return if (snapped == corners) listOf(snapped) else listOf(snapped, corners)
     }
 
     private fun readSingle(gray: GrayImage, corners: BoardCorners): CandidateRead? {
