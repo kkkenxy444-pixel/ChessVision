@@ -37,7 +37,7 @@ import com.chessvision.app.core.TurnMode
 import com.chessvision.app.engine.ChessEngine
 import com.chessvision.app.engine.EngineStatus
 import com.chessvision.app.engine.MoveCandidate
-import com.chessvision.app.recognition.BoardCorners
+import com.chessvision.app.recognition.CachedBoardGeometry
 import com.chessvision.app.recognition.RecognitionResult
 import com.chessvision.app.runtime.ChessVisionRuntime
 import kotlinx.coroutines.CancellationException
@@ -151,6 +151,9 @@ class OverlayService : Service() {
 
         settingsObserverJob = serviceScope.launch {
             settingsRepository.settings.collect { settings ->
+                val captureIntervalMs = (settings.effectiveIntervalMs / 4L).coerceIn(150L, 350L)
+                runtime.captureController.updateMinCaptureIntervalMs(captureIntervalMs)
+
                 val autoToggled = lastObservedAutoEnabled != null &&
                     lastObservedAutoEnabled != settings.autoAnalysisEnabled
                 val orientationChanged = lastObservedOrientationMode != null &&
@@ -507,7 +510,7 @@ class OverlayService : Service() {
                     continue
                 }
                 val capturedBaseline = captureVisualBaseline(
-                    region = autoCoordinator.lastConfirmedCorners,
+                    geometry = autoCoordinator.lastConfirmedGeometry,
                     allowCleanFallback = arrowsView?.visibility != View.VISIBLE
                 )
                 if (capturedBaseline != null) {
@@ -519,21 +522,37 @@ class OverlayService : Service() {
                 continue
             }
 
-            val watchPollMs = (settings.effectiveIntervalMs / 2L)
+            val watchPollMs = (settings.effectiveIntervalMs / 3L)
                 .coerceIn(MIN_WATCH_POLL_MS, MAX_WATCH_POLL_MS)
-            delay(watchPollMs)
 
-            if (isDraggingBubble || quickMenuView != null || isRecognizing || baselineNeedsRefresh) {
+            var peekFrame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
+            if (peekFrame == null) {
+                withTimeoutOrNull(watchPollMs) {
+                    capture.frameNotifications.first()
+                }
+                if (isDraggingBubble || quickMenuView != null || isRecognizing || baselineNeedsRefresh) {
+                    continue
+                }
+                if (capture.state() != CaptureState.ACTIVE) break
+                peekFrame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
+            }
+            if (peekFrame == null) {
                 continue
             }
-            if (capture.state() != CaptureState.ACTIVE) break
+
+            if (isDraggingBubble || quickMenuView != null || isRecognizing || baselineNeedsRefresh) {
+                if (!peekFrame.bitmap.isRecycled) peekFrame.bitmap.recycle()
+                continue
+            }
+            if (capture.state() != CaptureState.ACTIVE) {
+                if (!peekFrame.bitmap.isRecycled) peekFrame.bitmap.recycle()
+                break
+            }
 
             val watchEpoch = overlayUiEpoch
-            val watchRegion = autoCoordinator.lastConfirmedCorners
-            val peekFrame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
-                ?: continue
+            val watchGeometry = autoCoordinator.lastConfirmedGeometry
             val currentFp = peekFrame.consume { bitmap ->
-                BoardVisualFingerprint.extractFromBitmap(bitmap, watchRegion)
+                BoardVisualFingerprint.extractFromBitmapScaled(bitmap, watchGeometry)
             } ?: continue
 
             if (overlayUiEpoch != watchEpoch || baselineNeedsRefresh) {
@@ -546,7 +565,7 @@ class OverlayService : Service() {
 
             val settledFp = awaitVisualStability(
                 initialFingerprint = currentFp,
-                region = watchRegion,
+                geometry = watchGeometry,
                 expectedEpoch = watchEpoch
             ) ?: continue
 
@@ -560,7 +579,7 @@ class OverlayService : Service() {
                 continue
             }
 
-            val minCooldownMs = settings.effectiveIntervalMs.coerceIn(
+            val minCooldownMs = (settings.effectiveIntervalMs / 2L).coerceIn(
                 MIN_AUTO_SCAN_COOLDOWN_MS,
                 MAX_AUTO_SCAN_COOLDOWN_MS
             )
@@ -581,7 +600,7 @@ class OverlayService : Service() {
     }
 
     private suspend fun captureVisualBaseline(
-        region: BoardCorners?,
+        geometry: CachedBoardGeometry?,
         allowCleanFallback: Boolean
     ): BoardVisualFingerprint? {
         val epoch = overlayUiEpoch
@@ -603,14 +622,22 @@ class OverlayService : Service() {
 
         if (frame != null) {
             return frame.consume { bitmap ->
-                BoardVisualFingerprint.extractFromBitmap(bitmap, region)
+                BoardVisualFingerprint.extractFromBitmapScaled(bitmap, geometry)
             }
         }
 
         if (allowCleanFallback) {
             val fallback = lastCleanBoardFingerprint
-            if (fallback != null && (region == null || fallback.region == region)) {
-                return fallback
+            if (fallback != null) {
+                val expectedRegion = geometry?.scaleToFrame(fallback.frameWidth, fallback.frameHeight)
+                val matches = if (expectedRegion != null) {
+                    fallback.isBoardRegion && fallback.region == expectedRegion
+                } else {
+                    !fallback.isBoardRegion
+                }
+                if (matches) {
+                    return fallback
+                }
             }
         }
         return null
@@ -618,7 +645,7 @@ class OverlayService : Service() {
 
     private suspend fun awaitVisualStability(
         initialFingerprint: BoardVisualFingerprint,
-        region: BoardCorners?,
+        geometry: CachedBoardGeometry?,
         expectedEpoch: Long
     ): BoardVisualFingerprint? {
         val capture = runtime.captureController
@@ -643,7 +670,7 @@ class OverlayService : Service() {
             val nextFrame = capture.acquireLatestFrame(maxAgeMs = OVERLAY_MAX_FRAME_AGE_MS)
                 ?: return latestFp
             val nextFp = nextFrame.consume { bitmap ->
-                BoardVisualFingerprint.extractFromBitmap(bitmap, region)
+                BoardVisualFingerprint.extractFromBitmapScaled(bitmap, geometry)
             } ?: return latestFp
 
             if (!BoardVisualFingerprint.hasChanged(latestFp, nextFp)) {
@@ -682,6 +709,7 @@ class OverlayService : Service() {
                         discardCached = attemptIndex == 0,
                         isFinalAttempt = attemptIndex > 0,
                         isAutoTrigger = isAutoTrigger,
+                        cachedGeometry = if (attemptIndex == 0) autoCoordinator.lastConfirmedGeometry else null,
                         timing = timing
                     )
                 }
@@ -774,7 +802,7 @@ class OverlayService : Service() {
             }
 
             val (screenW, screenH) = currentScreenSize()
-            val progressGate = ProgressiveArrowGate()
+            val progressGate = ProgressiveArrowGate(minDepth = OVERLAY_PROGRESSIVE_MIN_DEPTH)
             var finalApplied = false
 
             val engineSearchStartMs = SystemClock.elapsedRealtime()
@@ -933,6 +961,7 @@ class OverlayService : Service() {
         discardCached: Boolean,
         isFinalAttempt: Boolean,
         isAutoTrigger: Boolean,
+        cachedGeometry: CachedBoardGeometry?,
         timing: OverlayTimingTracker
     ): OverlayValidationOutcome? {
         val capture = runtime.captureController
@@ -972,8 +1001,9 @@ class OverlayService : Service() {
                     runtime.recognizer.warmUp(settings.cpuUsageMode.onnxThreads)
                 }
                 frame.consume { bitmap ->
-                    val rawRecognition = runtime.recognizer.recognize(
+                    val rawRecognition = runtime.recognizer.recognizeWithHint(
                         bitmap = bitmap,
+                        cachedGeometry = cachedGeometry,
                         sideToMove = initialSide,
                         confidenceThreshold = settings.confidenceThreshold,
                         orientationMode = settings.orientationMode
@@ -981,9 +1011,16 @@ class OverlayService : Service() {
                     val recognition = rawRecognition?.let {
                         OverlayTurnResolver.applyTurn(it, settings.turnMode)
                     }
-                    lastCleanBoardFingerprint = BoardVisualFingerprint.extractFromBitmap(
+                    val recognizedGeometry = recognition?.let {
+                        CachedBoardGeometry(
+                            corners = it.corners,
+                            frameWidth = it.frameWidth,
+                            frameHeight = it.frameHeight
+                        )
+                    }
+                    lastCleanBoardFingerprint = BoardVisualFingerprint.extractFromBitmapScaled(
                         bitmap = bitmap,
-                        boardRegion = recognition?.corners
+                        cachedGeometry = recognizedGeometry
                     )
                     val outcome = OverlayAnalysisValidator.validate(recognition)
                     timing.addOnnxMs(
@@ -1477,22 +1514,23 @@ class OverlayService : Service() {
         private const val CHANNEL_ID = "chessvision_overlay"
         private const val NOTIFICATION_ID = 1002
         private const val FRAMES_BEFORE_CAPTURE = 2
-        private const val CAPTURE_SETTLE_MS = 40L
+        private const val CAPTURE_SETTLE_MS = 25L
         private const val FRESH_FRAME_WAIT_MS = 650L
-        private const val BASELINE_FRAME_WAIT_MS = 280L
-        private const val BASELINE_SETTLE_MS = 160L
-        private const val INITIAL_AUTO_SCAN_DELAY_MS = 200L
-        private const val AUTO_STABILITY_DELAY_MS = 220L
+        private const val BASELINE_FRAME_WAIT_MS = 240L
+        private const val BASELINE_SETTLE_MS = 80L
+        private const val INITIAL_AUTO_SCAN_DELAY_MS = 120L
+        private const val AUTO_STABILITY_DELAY_MS = 130L
         private const val MAX_VISUAL_SETTLE_STEPS = 6
-        private const val MIN_WATCH_POLL_MS = 200L
-        private const val MAX_WATCH_POLL_MS = 750L
-        private const val MIN_AUTO_SCAN_COOLDOWN_MS = 350L
-        private const val MAX_AUTO_SCAN_COOLDOWN_MS = 2_000L
-        private const val AUTO_PAUSE_POLL_MS = 200L
-        private const val AUTO_BUSY_POLL_MS = 100L
+        private const val MIN_WATCH_POLL_MS = 150L
+        private const val MAX_WATCH_POLL_MS = 350L
+        private const val MIN_AUTO_SCAN_COOLDOWN_MS = 150L
+        private const val MAX_AUTO_SCAN_COOLDOWN_MS = 400L
+        private const val AUTO_PAUSE_POLL_MS = 160L
+        private const val AUTO_BUSY_POLL_MS = 60L
         private const val AUTO_ERROR_BACKOFF_MS = 1_000L
         private const val OVERLAY_MAX_FRAME_AGE_MS = 10_000L
         private const val ENGINE_WAIT_TIMEOUT_MS = 3_000L
+        private const val OVERLAY_PROGRESSIVE_MIN_DEPTH = 6
 
         const val ACTION_START = "com.chessvision.app.overlay.ACTION_START"
         const val ACTION_STOP = "com.chessvision.app.overlay.ACTION_STOP"

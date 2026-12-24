@@ -1,6 +1,9 @@
 package com.chessvision.app.recognition
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -10,7 +13,7 @@ import kotlin.math.roundToInt
  */
 object BitmapConverter {
 
-    const val MAX_DETECT_DIM = 1600
+    const val MAX_DETECT_DIM = 1280
 
     fun toGrayImage(bitmap: Bitmap, maxDim: Int = MAX_DETECT_DIM): GrayImage {
         val w = bitmap.width
@@ -46,6 +49,47 @@ object BitmapConverter {
         } finally {
             if (sourceBitmap !== bitmap) {
                 sourceBitmap.recycle()
+            }
+        }
+    }
+
+    /**
+     * Fast-path crop and filtered downscale of ONLY the cached chessboard region directly into
+     * a `256x256` [GrayImage] (65,536 pixels instead of full-screen conversion).
+     */
+    fun extractBoardGray256(bitmap: Bitmap, cached: CachedBoardGeometry): GrayImage? {
+        if (bitmap.isRecycled) return null
+        val bw = bitmap.width
+        val bh = bitmap.height
+        if (!cached.isCompatibleWithFrame(bw, bh)) return null
+        val mapped = cached.scaleToFrame(bw, bh) ?: return null
+
+        val boardBitmap = Bitmap.createBitmap(
+            TileExtractor.BOARD_PX,
+            TileExtractor.BOARD_PX,
+            Bitmap.Config.ARGB_8888
+        )
+        return try {
+            val canvas = Canvas(boardBitmap)
+            val srcRect = Rect(mapped.x0, mapped.y0, mapped.x1, mapped.y1)
+            val dstRect = Rect(0, 0, TileExtractor.BOARD_PX, TileExtractor.BOARD_PX)
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(bitmap, srcRect, dstRect, paint)
+
+            val pixels = IntArray(TileExtractor.BOARD_PX * TileExtractor.BOARD_PX)
+            boardBitmap.getPixels(
+                pixels,
+                0,
+                TileExtractor.BOARD_PX,
+                0,
+                0,
+                TileExtractor.BOARD_PX,
+                TileExtractor.BOARD_PX
+            )
+            TileExtractor.argbIntsToGray(pixels, TileExtractor.BOARD_PX, TileExtractor.BOARD_PX)
+        } finally {
+            if (!boardBitmap.isRecycled) {
+                boardBitmap.recycle()
             }
         }
     }

@@ -5,6 +5,7 @@ import com.chessvision.app.core.FenPosition
 import com.chessvision.app.core.SquareContent
 import com.chessvision.app.core.TurnMode
 import com.chessvision.app.recognition.BoardCorners
+import com.chessvision.app.recognition.CachedBoardGeometry
 import com.chessvision.app.recognition.RecognitionResult
 
 /**
@@ -60,8 +61,11 @@ class AutoOverlayCoordinator(
     var lastConfirmedOrientation: BoardOrientation? = null
         private set
 
-    var lastConfirmedCorners: BoardCorners? = null
+    var lastConfirmedGeometry: CachedBoardGeometry? = null
         private set
+
+    val lastConfirmedCorners: BoardCorners?
+        get() = lastConfirmedGeometry?.corners
 
     var isWaitingForOpponent: Boolean = false
         private set
@@ -88,7 +92,11 @@ class AutoOverlayCoordinator(
             hasDisplayedArrowsForCurrentPosition = false
         }
 
-        lastConfirmedCorners = recognition.corners
+        lastConfirmedGeometry = CachedBoardGeometry(
+            corners = recognition.corners,
+            frameWidth = recognition.frameWidth,
+            frameHeight = recognition.frameHeight
+        )
         val transition = BoardTransitionDetector.classify(lastConfirmedSquares, recognition.squares)
 
         return when (transition) {
@@ -168,7 +176,7 @@ class AutoOverlayCoordinator(
     ): AutoRejectionAction {
         consecutiveRejects++
         if (!boardDetected) {
-            lastConfirmedCorners = null
+            lastConfirmedGeometry = null
             val absentSince = boardAbsentSinceMs ?: nowMs.also { boardAbsentSinceMs = it }
             return if (nowMs - absentSince >= boardAbsenceExpireMs) {
                 reset()
@@ -200,7 +208,11 @@ class AutoOverlayCoordinator(
         }
         lastConfirmedOrientation = recognition.orientation
         lastConfirmedSideToMove = recognition.fen.sideToMove
-        lastConfirmedCorners = recognition.corners
+        lastConfirmedGeometry = CachedBoardGeometry(
+            corners = recognition.corners,
+            frameWidth = recognition.frameWidth,
+            frameHeight = recognition.frameHeight
+        )
         isWaitingForOpponent = false
         hasDisplayedArrowsForCurrentPosition = true
     }
@@ -220,7 +232,7 @@ class AutoOverlayCoordinator(
         previousConfirmedSquares = null
         lastConfirmedOrientation = null
         lastConfirmedSideToMove = null
-        lastConfirmedCorners = null
+        lastConfirmedGeometry = null
         isWaitingForOpponent = false
         hasDisplayedArrowsForCurrentPosition = false
         boardAbsentSinceMs = null

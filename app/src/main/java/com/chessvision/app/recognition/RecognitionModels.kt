@@ -3,6 +3,7 @@ package com.chessvision.app.recognition
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.core.FenPosition
 import com.chessvision.app.core.SquareContent
+import kotlin.math.roundToInt
 
 /**
  * Axis-aligned bounding box of a detected chessboard in grayscale image coordinates.
@@ -15,6 +16,50 @@ data class BoardCorners(
 ) {
     val width: Int get() = x1 - x0
     val height: Int get() = y1 - y0
+}
+
+/**
+ * Cached chessboard bounding box paired with the detection frame size it was measured in.
+ * Enables proportional coordinate mapping onto raw screen Bitmaps for fast-path cropping
+ * and visual change detection.
+ */
+data class CachedBoardGeometry(
+    val corners: BoardCorners,
+    val frameWidth: Int,
+    val frameHeight: Int
+) {
+    fun scaleToFrame(targetWidth: Int, targetHeight: Int): BoardCorners? {
+        if (frameWidth <= 0 || frameHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) {
+            return null
+        }
+        val sx = targetWidth.toFloat() / frameWidth.toFloat()
+        val sy = targetHeight.toFloat() / frameHeight.toFloat()
+        val x0 = (corners.x0 * sx).roundToInt()
+        val y0 = (corners.y0 * sy).roundToInt()
+        val x1 = (corners.x1 * sx).roundToInt()
+        val y1 = (corners.y1 * sy).roundToInt()
+        if (x1 <= x0 || y1 <= y0) return null
+        return BoardCorners(x0 = x0, y0 = y0, x1 = x1, y1 = y1)
+    }
+
+    fun isCompatibleWithFrame(targetWidth: Int, targetHeight: Int): Boolean {
+        if (frameWidth <= 0 || frameHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) {
+            return false
+        }
+        val sameOrientation = (frameHeight >= frameWidth) == (targetHeight >= targetWidth)
+        if (!sameOrientation) return false
+        val mapped = scaleToFrame(targetWidth, targetHeight) ?: return false
+        return mapped.x0 >= 0 &&
+            mapped.y0 >= 0 &&
+            mapped.x1 <= targetWidth &&
+            mapped.y1 <= targetHeight &&
+            mapped.width >= MIN_BOARD_DIM &&
+            mapped.height >= MIN_BOARD_DIM
+    }
+
+    companion object {
+        private const val MIN_BOARD_DIM = 32
+    }
 }
 
 /**

@@ -94,7 +94,7 @@ fun HomeScreen(
             ) {
                 // Title
                 Text(
-                    text = "ChessVision",
+                    text = "ChessVision v3",
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onBackground

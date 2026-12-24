@@ -65,7 +65,8 @@ class ChessVisionController(
     private fun observeStateFlows() {
         scope.launch {
             settingsRepository.settings.collect { settings ->
-                captureController.updateMinCaptureIntervalMs(settings.effectiveIntervalMs / 2)
+                val captureIntervalMs = (settings.effectiveIntervalMs / 4L).coerceIn(150L, 350L)
+                captureController.updateMinCaptureIntervalMs(captureIntervalMs)
                 (recognizer as? ChessBoardRecognizer)?.configureThreads(settings.cpuUsageMode.onnxThreads)
                 chessEngine.configureThreads(settings.engineThreads)
                 _uiState.update { it.copy(settings = settings) }

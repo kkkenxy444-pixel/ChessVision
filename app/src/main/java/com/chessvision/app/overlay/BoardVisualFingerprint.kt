@@ -2,6 +2,7 @@ package com.chessvision.app.overlay
 
 import android.graphics.Bitmap
 import com.chessvision.app.recognition.BoardCorners
+import com.chessvision.app.recognition.CachedBoardGeometry
 import kotlin.math.abs
 
 /**
@@ -57,6 +58,23 @@ class BoardVisualFingerprint(
         private const val STRONG_CELL_DIFF_THRESHOLD = 12f
         private const val MODERATE_CELL_DIFF_THRESHOLD = 8f
 
+        fun extractFromBitmapScaled(
+            bitmap: Bitmap,
+            cachedGeometry: CachedBoardGeometry?
+        ): BoardVisualFingerprint? {
+            if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+                return null
+            }
+            val scaledRegion = cachedGeometry
+                ?.takeIf { it.isCompatibleWithFrame(bitmap.width, bitmap.height) }
+                ?.scaleToFrame(bitmap.width, bitmap.height)
+            return extract(
+                frameWidth = bitmap.width,
+                frameHeight = bitmap.height,
+                boardRegion = scaledRegion
+            ) { x, y -> bitmap.getPixel(x, y) }
+        }
+
         fun extractFromBitmap(
             bitmap: Bitmap,
             boardRegion: BoardCorners?
@@ -69,6 +87,23 @@ class BoardVisualFingerprint(
                 frameHeight = bitmap.height,
                 boardRegion = boardRegion
             ) { x, y -> bitmap.getPixel(x, y) }
+        }
+
+        fun extractScaled(
+            frameWidth: Int,
+            frameHeight: Int,
+            cachedGeometry: CachedBoardGeometry?,
+            pixelAt: (x: Int, y: Int) -> Int
+        ): BoardVisualFingerprint? {
+            val scaledRegion = cachedGeometry
+                ?.takeIf { it.isCompatibleWithFrame(frameWidth, frameHeight) }
+                ?.scaleToFrame(frameWidth, frameHeight)
+            return extract(
+                frameWidth = frameWidth,
+                frameHeight = frameHeight,
+                boardRegion = scaledRegion,
+                pixelAt = pixelAt
+            )
         }
 
         /**

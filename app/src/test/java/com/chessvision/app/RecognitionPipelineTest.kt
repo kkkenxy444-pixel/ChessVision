@@ -5,11 +5,13 @@ import com.chessvision.app.core.FenComposer
 import com.chessvision.app.core.OrientationMode
 import com.chessvision.app.core.SquareContent
 import com.chessvision.app.recognition.BoardCorners
+import com.chessvision.app.recognition.CachedBoardGeometry
 import com.chessvision.app.recognition.ChessBoardRecognizer
 import com.chessvision.app.recognition.GrayImage
 import com.chessvision.app.recognition.RecognitionIssue
 import com.chessvision.app.recognition.RecognitionPostProcessor
 import com.chessvision.app.recognition.TileClassifier
+import com.chessvision.app.recognition.TileExtractor
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -300,5 +302,69 @@ class RecognitionPipelineTest {
         val flippedBack = RecognitionPostProcessor.flipResultOrientation(manualBlack)
         assertEquals(BoardOrientation.WHITE_BOTTOM, flippedBack.orientation)
         assertEquals(SquareContent.WHITE_KING, flippedBack.squares[4])
+    }
+
+    @Test
+    fun `fast-path recognizeGrayWithHint runs single classifier pass and falls back cleanly on bad hint`() = runTest {
+        val g = loadGoldenGray()
+        val validCorners = BoardCorners(30, 14, 542, 526)
+
+        var calls = 0
+        val stubClassifier = object : TileClassifier {
+            override fun isReady(): Boolean = true
+            override fun classifyTiles(tilesInput: FloatArray): FloatArray {
+                calls++
+                return probsFor(
+                    overrides = mapOf(
+                        4 to (SquareContent.WHITE_KING to 0.97f),
+                        60 to (SquareContent.BLACK_KING to 0.96f),
+                        12 to (SquareContent.WHITE_PAWN to 0.95f)
+                    )
+                )
+            }
+            override fun close() = Unit
+        }
+        val recognizer = ChessBoardRecognizer(stubClassifier)
+
+        // Valid cached corners -> single ONNX pass, skips BoardDetector entirely
+        val fast = recognizer.recognizeGrayWithHint(g, validCorners)
+        assertNotNull(fast)
+        assertTrue(fast!!.reliable)
+        assertTrue(fast.plausible)
+        assertEquals(1, calls)
+        assertEquals(validCorners, fast.corners)
+
+        // Bad hint pointing to non-board uniform corner -> fails boardness, falls back to full detector
+        calls = 0
+        val badHint = BoardCorners(0, 0, 64, 64)
+        val fallback = recognizer.recognizeGrayWithHint(g, badHint)
+        assertNotNull(fallback)
+        assertTrue(fallback!!.reliable)
+        assertTrue(calls >= 1)
+        assertTrue(kotlin.math.abs(fallback.corners.x0 - 30) <= 3)
+    }
+
+    @Test
+    fun `cached board geometry validates compatibility and extracts 256x256 tiles cleanly`() {
+        val geom = CachedBoardGeometry(
+            corners = BoardCorners(0, 300, 540, 840),
+            frameWidth = 540,
+            frameHeight = 1200
+        )
+        assertTrue(geom.isCompatibleWithFrame(1080, 2400))
+        assertEquals(BoardCorners(0, 600, 1080, 1680), geom.scaleToFrame(1080, 2400))
+        // Landscape frame is incompatible with portrait cached geometry
+        assertFalse(geom.isCompatibleWithFrame(2400, 1080))
+
+        val board256 = GrayImage(
+            data = FloatArray(TileExtractor.BOARD_PX * TileExtractor.BOARD_PX) { idx ->
+                ((idx % 256).toFloat())
+            },
+            width = TileExtractor.BOARD_PX,
+            height = TileExtractor.BOARD_PX
+        )
+        val fastTiles = TileExtractor.extractTilesFromBoard256(board256)
+        assertEquals(TileExtractor.MODEL_INPUT_FLOATS, fastTiles.size)
+        assertEquals(0f, fastTiles[0], 1e-6f)
     }
 }

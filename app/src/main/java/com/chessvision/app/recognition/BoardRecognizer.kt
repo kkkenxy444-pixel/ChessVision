@@ -25,6 +25,14 @@ interface BoardRecognizer : AutoCloseable {
         orientationMode: OrientationMode = OrientationMode.AUTO
     ): RecognitionResult?
 
+    suspend fun recognizeWithHint(
+        bitmap: Bitmap,
+        cachedGeometry: CachedBoardGeometry?,
+        sideToMove: FenPosition.Side = FenPosition.Side.WHITE,
+        confidenceThreshold: Float = RecognitionPostProcessor.CONFIDENCE_FLOOR,
+        orientationMode: OrientationMode = OrientationMode.AUTO
+    ): RecognitionResult? = recognize(bitmap, sideToMove, confidenceThreshold, orientationMode)
+
     suspend fun recognizeGray(
         gray: GrayImage,
         sideToMove: FenPosition.Side = FenPosition.Side.WHITE,
@@ -80,6 +88,39 @@ class ChessBoardRecognizer(
         recognizeGrayInternal(gray, sideToMove, confidenceThreshold, orientationMode)
     }
 
+    /**
+     * Fast-path recognition using previously detected [cachedGeometry]: crops only the board into
+     * 256x256, checks checkerboard correlation, and runs a single ONNX pass (~40-80ms).
+     * Automatically falls back to full-screen board detection if the fast-path check fails.
+     */
+    override suspend fun recognizeWithHint(
+        bitmap: Bitmap,
+        cachedGeometry: CachedBoardGeometry?,
+        sideToMove: FenPosition.Side,
+        confidenceThreshold: Float,
+        orientationMode: OrientationMode
+    ): RecognitionResult? = withContext(computeDispatcher) {
+        if (cachedGeometry != null) {
+            val boardGray256 = BitmapConverter.extractBoardGray256(bitmap, cachedGeometry)
+            if (boardGray256 != null) {
+                val fastResult = tryFastPathFromBoard256(
+                    boardGray256 = boardGray256,
+                    corners = cachedGeometry.corners,
+                    frameWidth = cachedGeometry.frameWidth,
+                    frameHeight = cachedGeometry.frameHeight,
+                    sideToMove = sideToMove,
+                    confidenceThreshold = confidenceThreshold,
+                    orientationMode = orientationMode
+                )
+                if (fastResult != null) {
+                    return@withContext fastResult
+                }
+            }
+        }
+        val gray = BitmapConverter.toGrayImage(bitmap)
+        recognizeGrayInternal(gray, sideToMove, confidenceThreshold, orientationMode)
+    }
+
     override suspend fun recognizeGray(
         gray: GrayImage,
         sideToMove: FenPosition.Side,
@@ -87,6 +128,93 @@ class ChessBoardRecognizer(
         orientationMode: OrientationMode
     ): RecognitionResult? = withContext(computeDispatcher) {
         recognizeGrayInternal(gray, sideToMove, confidenceThreshold, orientationMode)
+    }
+
+    /**
+     * Pure-Kotlin fast-path recognition on an in-memory [GrayImage] using [hintCorners],
+     * falling back to full detection if boardness, confidence, or plausibility fails.
+     */
+    suspend fun recognizeGrayWithHint(
+        gray: GrayImage,
+        hintCorners: BoardCorners?,
+        sideToMove: FenPosition.Side = FenPosition.Side.WHITE,
+        confidenceThreshold: Float = RecognitionPostProcessor.CONFIDENCE_FLOOR,
+        orientationMode: OrientationMode = OrientationMode.AUTO
+    ): RecognitionResult? = withContext(computeDispatcher) {
+        if (hintCorners != null &&
+            hintCorners.width >= 32 &&
+            hintCorners.height >= 32 &&
+            hintCorners.x0 >= 0 &&
+            hintCorners.y0 >= 0 &&
+            hintCorners.x1 <= gray.width &&
+            hintCorners.y1 <= gray.height
+        ) {
+            val boardness = BoardDetector.boardness(gray, hintCorners)
+            if (boardness >= FAST_PATH_MIN_BOARDNESS) {
+                val tiles = TileExtractor.extractTiles(gray, hintCorners)
+                val probs = classifier.classifyTiles(tiles)
+                val prediction = RecognitionPostProcessor.probsToTilePrediction(probs)
+                if (prediction.minConfidence >= confidenceThreshold &&
+                    RecognitionPostProcessor.hasOneKingPerSide(prediction.placement)
+                ) {
+                    val result = RecognitionPostProcessor.buildRecognitionResult(
+                        prediction = prediction,
+                        corners = hintCorners,
+                        frameWidth = gray.width,
+                        frameHeight = gray.height,
+                        contested = false,
+                        sideToMove = sideToMove,
+                        confidenceThreshold = confidenceThreshold,
+                        orientationMode = orientationMode
+                    )
+                    if (result.plausible && result.reliable && !result.needsReview) {
+                        return@withContext result
+                    }
+                }
+            }
+        }
+        recognizeGrayInternal(gray, sideToMove, confidenceThreshold, orientationMode)
+    }
+
+    private fun tryFastPathFromBoard256(
+        boardGray256: GrayImage,
+        corners: BoardCorners,
+        frameWidth: Int,
+        frameHeight: Int,
+        sideToMove: FenPosition.Side,
+        confidenceThreshold: Float,
+        orientationMode: OrientationMode
+    ): RecognitionResult? {
+        val boardness = BoardDetector.boardness(
+            boardGray256,
+            BoardCorners(0, 0, TileExtractor.BOARD_PX, TileExtractor.BOARD_PX)
+        )
+        if (boardness < FAST_PATH_MIN_BOARDNESS) {
+            return null
+        }
+        val tiles = TileExtractor.extractTilesFromBoard256(boardGray256)
+        val probs = classifier.classifyTiles(tiles)
+        val prediction = RecognitionPostProcessor.probsToTilePrediction(probs)
+        if (prediction.minConfidence < confidenceThreshold ||
+            !RecognitionPostProcessor.hasOneKingPerSide(prediction.placement)
+        ) {
+            return null
+        }
+        val result = RecognitionPostProcessor.buildRecognitionResult(
+            prediction = prediction,
+            corners = corners,
+            frameWidth = frameWidth,
+            frameHeight = frameHeight,
+            contested = false,
+            sideToMove = sideToMove,
+            confidenceThreshold = confidenceThreshold,
+            orientationMode = orientationMode
+        )
+        return if (result.plausible && result.reliable && !result.needsReview) {
+            result
+        } else {
+            null
+        }
     }
 
     override fun close() {
@@ -137,14 +265,60 @@ class ChessBoardRecognizer(
         orientationMode: OrientationMode
     ): ScanCandidateResult? {
         val boxes = firstLookBoxes(gray)
-        val reads = readAll(gray, boxes)
+        if (boxes.isEmpty()) {
+            val blurredOnly = BoardDetector.findBlurredBoardCandidates(gray, emptyList())
+            val reads = readAll(gray, blurredOnly)
+            val best = mostConfident(reads) ?: return null
+            val contested = reads.any { other ->
+                other.prediction.placement != best.prediction.placement &&
+                    other.prediction.meanConfidence >= best.prediction.meanConfidence - CONTEST_MARGIN
+            }
+            val result = RecognitionPostProcessor.buildRecognitionResult(
+                prediction = best.prediction,
+                corners = best.corners,
+                frameWidth = frameWidth,
+                frameHeight = frameHeight,
+                contested = contested,
+                sideToMove = sideToMove,
+                confidenceThreshold = confidenceThreshold,
+                orientationMode = orientationMode
+            )
+            return ScanCandidateResult(
+                result = result,
+                isSingleKingInvariantMet = RecognitionPostProcessor.hasOneKingPerSide(result.placement)
+            )
+        }
+
+        // Evaluate the snapped candidate first; if it is already confident and well-aligned,
+        // avoid a redundant second ONNX pass and expensive blurred second-look passes.
+        val reads = ArrayList<CandidateRead>(boxes.size + 4)
+        val primary = readSingle(gray, boxes.first())
+        if (primary != null) {
+            reads.add(primary)
+            if (isSettledFirstLook(gray, primary, frameWidth, frameHeight, confidenceThreshold)) {
+                val result = RecognitionPostProcessor.buildRecognitionResult(
+                    prediction = primary.prediction,
+                    corners = primary.corners,
+                    frameWidth = frameWidth,
+                    frameHeight = frameHeight,
+                    contested = false,
+                    sideToMove = sideToMove,
+                    confidenceThreshold = confidenceThreshold,
+                    orientationMode = orientationMode
+                )
+                return ScanCandidateResult(
+                    result = result,
+                    isSingleKingInvariantMet = RecognitionPostProcessor.hasOneKingPerSide(result.placement)
+                )
+            }
+        }
+
+        for (i in 1 until boxes.size) {
+            readSingle(gray, boxes[i])?.let { reads.add(it) }
+        }
+
         val first = mostConfident(reads)
-        if (first != null &&
-            first.prediction.minConfidence >= confidenceThreshold &&
-            RecognitionPostProcessor.hasOneKingPerSide(first.prediction.placement) &&
-            BoardDetector.boardness(gray, first.corners) >= SETTLED_BOARDNESS &&
-            !RecognitionPostProcessor.isBoardClipped(first.corners, frameWidth, frameHeight)
-        ) {
+        if (first != null && isSettledFirstLook(gray, first, frameWidth, frameHeight, confidenceThreshold)) {
             val result = RecognitionPostProcessor.buildRecognitionResult(
                 prediction = first.prediction,
                 corners = first.corners,
@@ -187,20 +361,41 @@ class ChessBoardRecognizer(
         )
     }
 
+    private fun isSettledFirstLook(
+        gray: GrayImage,
+        candidate: CandidateRead,
+        frameWidth: Int,
+        frameHeight: Int,
+        confidenceThreshold: Float
+    ): Boolean {
+        if (candidate.prediction.minConfidence < confidenceThreshold) return false
+        if (!RecognitionPostProcessor.hasOneKingPerSide(candidate.prediction.placement)) return false
+        if (RecognitionPostProcessor.isBoardClipped(candidate.corners, frameWidth, frameHeight)) return false
+
+        val boardness = BoardDetector.boardness(gray, candidate.corners)
+        return boardness >= SETTLED_BOARDNESS ||
+            (candidate.prediction.minConfidence >= HIGH_CONFIDENCE_SETTLE_FLOOR &&
+                boardness >= HIGH_CONFIDENCE_MIN_BOARDNESS)
+    }
+
     private fun firstLookBoxes(gray: GrayImage): List<BoardCorners> {
         val corners = BoardDetector.findChessboardCorners(gray) ?: return emptyList()
         val snapped = BoardDetector.snapCorners(gray, corners)
-        return if (snapped == corners) listOf(corners) else listOf(corners, snapped)
+        return if (snapped == corners) listOf(snapped) else listOf(snapped, corners)
+    }
+
+    private fun readSingle(gray: GrayImage, corners: BoardCorners): CandidateRead? {
+        if (corners.width <= 0 || corners.height <= 0) return null
+        val tiles = TileExtractor.extractTiles(gray, corners)
+        val probs = classifier.classifyTiles(tiles)
+        val prediction = RecognitionPostProcessor.probsToTilePrediction(probs)
+        return CandidateRead(prediction = prediction, corners = corners)
     }
 
     private fun readAll(gray: GrayImage, boxes: List<BoardCorners>): MutableList<CandidateRead> {
         val reads = ArrayList<CandidateRead>(boxes.size)
         for (corners in boxes) {
-            if (corners.width <= 0 || corners.height <= 0) continue
-            val tiles = TileExtractor.extractTiles(gray, corners)
-            val probs = classifier.classifyTiles(tiles)
-            val prediction = RecognitionPostProcessor.probsToTilePrediction(probs)
-            reads.add(CandidateRead(prediction = prediction, corners = corners))
+            readSingle(gray, corners)?.let { reads.add(it) }
         }
         return reads
     }
@@ -231,6 +426,9 @@ class ChessBoardRecognizer(
     companion object {
         private const val MAX_SCAN_PASSES = 3
         private const val SETTLED_BOARDNESS = 0.8f
+        private const val HIGH_CONFIDENCE_SETTLE_FLOOR = 0.85f
+        private const val HIGH_CONFIDENCE_MIN_BOARDNESS = 0.60f
+        private const val FAST_PATH_MIN_BOARDNESS = 0.45f
         private const val CONTEST_MARGIN = 0.03f
 
         fun create(context: Context): ChessBoardRecognizer {

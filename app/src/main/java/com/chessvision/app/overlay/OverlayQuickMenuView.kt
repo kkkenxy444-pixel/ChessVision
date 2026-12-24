@@ -47,7 +47,7 @@ class OverlayQuickMenuView(
         elevation = dp(8).toFloat()
 
         val titleView = TextView(context).apply {
-            text = "ChessVision"
+            text = "ChessVision v3"
             setTextColor(Color.rgb(139, 148, 158))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)

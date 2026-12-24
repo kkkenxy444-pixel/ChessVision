@@ -2,6 +2,8 @@ package com.chessvision.app
 
 import com.chessvision.app.overlay.BoardVisualFingerprint
 import com.chessvision.app.recognition.BoardCorners
+import com.chessvision.app.recognition.CachedBoardGeometry
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -150,5 +152,39 @@ class BoardVisualFingerprintTest {
         assertNotNull(fpLandscape)
         assertFalse(fpLandscape!!.isBoardRegion)
         assertTrue(BoardVisualFingerprint.hasChanged(fpPortrait, fpLandscape))
+    }
+
+    @Test
+    fun `cached board geometry scales downscaled detection corners across full raw bitmap`() {
+        // Simulate 1080x2400 raw bitmap where chessboard occupies full width y in [600, 1680)
+        // and detector ran on 540x1200 half-scale frame (corners: 0, 300, 540, 840).
+        val rawW = 1080
+        val rawH = 2400
+        val rawBoard = BoardCorners(0, 600, 1080, 1680)
+        val cached = CachedBoardGeometry(
+            corners = BoardCorners(0, 300, 540, 840),
+            frameWidth = 540,
+            frameHeight = 1200
+        )
+
+        val img1 = makeChessboardImage(width = rawW, height = rawH, board = rawBoard)
+        val imgBottomRightMoved = img1.copyOf()
+        // Change bottom-right corner square (row=7, col=7 -> x in [945, 1080), y in [1545, 1680)),
+        // which would have been MISSED without proportional scaling!
+        for (y in 1560 until 1660) {
+            for (x in 960 until 1060) {
+                imgBottomRightMoved[y * rawW + x] = rgb(15, 15, 15)
+            }
+        }
+
+        val fp1 = BoardVisualFingerprint.extractScaled(rawW, rawH, cached) { x, y -> img1[y * rawW + x] }
+        val fp2 = BoardVisualFingerprint.extractScaled(rawW, rawH, cached) { x, y ->
+            imgBottomRightMoved[y * rawW + x]
+        }
+
+        assertNotNull(fp1)
+        assertTrue(fp1!!.isBoardRegion)
+        assertEquals(rawBoard, fp1.region)
+        assertTrue(BoardVisualFingerprint.hasChanged(fp1, fp2))
     }
 }
