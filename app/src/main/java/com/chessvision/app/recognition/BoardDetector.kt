@@ -1,7 +1,6 @@
 package com.chessvision.app.recognition
 
 import kotlin.math.abs
-import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -268,12 +267,25 @@ object BoardDetector {
         val n = if (isRows) height else width
         val pos = DoubleArray(n)
         val neg = DoubleArray(n)
-        for (y in 0 until height) {
-            val rowOffset = y * width
-            for (x in 0 until width) {
-                val g = grad[rowOffset + x].toDouble()
-                val idx = if (isRows) y else x
-                if (g > 0.0) pos[idx] += g else neg[idx] -= g
+        if (isRows) {
+            for (y in 0 until height) {
+                val rowOffset = y * width
+                var p = 0.0
+                var ng = 0.0
+                for (x in 0 until width) {
+                    val g = grad[rowOffset + x].toDouble()
+                    if (g > 0.0) p += g else ng -= g
+                }
+                pos[y] = p
+                neg[y] = ng
+            }
+        } else {
+            for (y in 0 until height) {
+                val rowOffset = y * width
+                for (x in 0 until width) {
+                    val g = grad[rowOffset + x].toDouble()
+                    if (g > 0.0) pos[x] += g else neg[x] -= g
+                }
             }
         }
         val out = DoubleArray(n)
@@ -426,21 +438,30 @@ object BoardDetector {
         val h = y1 - y0
         if (w <= 0 || h <= 0) return 0.0
 
+        val imgW = img.width
+        val imgH = img.height
+        val data = img.data
+        val sxTable = IntArray(64) { tx -> x0 + ((tx * w) ushr 6) }
+
         var score = 0.0
         for (ty in 0 until 64) {
-            val sy = y0 + floor((ty * h) / 64.0).toInt()
+            val sy = y0 + ((ty * h) ushr 6)
+            if (sy !in 0 until imgH) continue
+            val rowOffset = sy * imgW
+            val rowParity = ty ushr 3
             for (tx in 0 until 64) {
-                val sx = x0 + floor((tx * w) / 64.0).toInt()
-                val px = if (sx in 0 until img.width && sy in 0 until img.height) {
-                    img.data[sy * img.width + sx].toDouble()
-                } else {
-                    0.0
+                val sx = sxTable[tx]
+                if (sx in 0 until imgW) {
+                    val px = data[rowOffset + sx].toDouble()
+                    if (((rowParity + (tx ushr 3)) and 1) == 0) {
+                        score += px
+                    } else {
+                        score -= px
+                    }
                 }
-                val parity = if (((tx / 8) + (ty / 8)) % 2 == 0) 1.0 else -1.0
-                score += (parity * px) / 64.0
             }
         }
-        return score
+        return score / 64.0
     }
 
     private fun reconstructSquareBoard(

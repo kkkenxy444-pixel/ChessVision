@@ -91,6 +91,17 @@ object TileExtractor {
         boardToTiles(extractBoardImage(img, corners))
 
     /**
+     * Converts a pre-cropped `256x256` [GrayImage] directly into `[64 * 1024]` normalized tiles.
+     */
+    fun extractTilesFromBoard256(boardGray256: GrayImage): FloatArray {
+        require(boardGray256.width == BOARD_PX && boardGray256.height == BOARD_PX) {
+            "Expected ${BOARD_PX}x${BOARD_PX} board image, got ${boardGray256.width}x${boardGray256.height}."
+        }
+        val normalized = FloatArray(BOARD_PX * BOARD_PX) { i -> boardGray256.data[i] / 255f }
+        return boardToTiles(normalized)
+    }
+
+    /**
      * Converts packed RGBA bytes (`0..255` unsigned) to ITU-R 601 grayscale `[0f, 255f]`.
      */
     fun rgbaBytesToGray(rgba: ByteArray, width: Int, height: Int): GrayImage {
