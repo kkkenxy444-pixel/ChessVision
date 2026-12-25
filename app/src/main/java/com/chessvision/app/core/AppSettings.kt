@@ -37,9 +37,7 @@ data class AppSettings(
     val engineDepth: Int = DEFAULT_ENGINE_DEPTH,
     val engineThreads: Int = DEFAULT_ENGINE_THREADS,
     val orientationMode: OrientationMode = OrientationMode.AUTO,
-    val cpuUsageMode: CpuUsageMode = CpuUsageMode.BALANCED,
-    val autoAnalyzeOnMove: Boolean = DEFAULT_AUTO_ANALYZE_ON_MOVE,
-    val floatingOverlayEnabled: Boolean = DEFAULT_FLOATING_OVERLAY_ENABLED
+    val cpuUsageMode: CpuUsageMode = CpuUsageMode.BALANCED
 ) {
     val effectiveIntervalMs: Long
         get() = maxOf(recognitionIntervalMs, cpuUsageMode.minIntervalMs)
@@ -47,7 +45,7 @@ data class AppSettings(
     companion object {
         const val MIN_INTERVAL_MS = 400L
         const val MAX_INTERVAL_MS = 3000L
-        const val DEFAULT_RECOGNITION_INTERVAL_MS = 800L
+        const val DEFAULT_RECOGNITION_INTERVAL_MS = 1000L
 
         const val MIN_CONFIDENCE_THRESHOLD = 0.50f
         const val MAX_CONFIDENCE_THRESHOLD = 0.95f
@@ -60,9 +58,6 @@ data class AppSettings(
         const val MIN_ENGINE_THREADS = 1
         const val MAX_ENGINE_THREADS = 4
         const val DEFAULT_ENGINE_THREADS = 1
-
-        const val DEFAULT_AUTO_ANALYZE_ON_MOVE = true
-        const val DEFAULT_FLOATING_OVERLAY_ENABLED = true
     }
 }
 
@@ -98,8 +93,6 @@ class AppSettingsRepository(context: Context) {
         val threads = prefs.getInt(KEY_ENGINE_THREADS, AppSettings.DEFAULT_ENGINE_THREADS)
         val orientName = prefs.getString(KEY_ORIENTATION_MODE, OrientationMode.AUTO.name)
         val cpuName = prefs.getString(KEY_CPU_USAGE_MODE, CpuUsageMode.BALANCED.name)
-        val autoAnalyze = prefs.getBoolean(KEY_AUTO_ANALYZE, AppSettings.DEFAULT_AUTO_ANALYZE_ON_MOVE)
-        val floatingOverlay = prefs.getBoolean(KEY_FLOATING_OVERLAY, AppSettings.DEFAULT_FLOATING_OVERLAY_ENABLED)
 
         return sanitize(
             AppSettings(
@@ -110,9 +103,7 @@ class AppSettingsRepository(context: Context) {
                 orientationMode = OrientationMode.entries.firstOrNull { it.name == orientName }
                     ?: OrientationMode.AUTO,
                 cpuUsageMode = CpuUsageMode.entries.firstOrNull { it.name == cpuName }
-                    ?: CpuUsageMode.BALANCED,
-                autoAnalyzeOnMove = autoAnalyze,
-                floatingOverlayEnabled = floatingOverlay
+                    ?: CpuUsageMode.BALANCED
             )
         )
     }
@@ -125,8 +116,6 @@ class AppSettingsRepository(context: Context) {
             .putInt(KEY_ENGINE_THREADS, value.engineThreads)
             .putString(KEY_ORIENTATION_MODE, value.orientationMode.name)
             .putString(KEY_CPU_USAGE_MODE, value.cpuUsageMode.name)
-            .putBoolean(KEY_AUTO_ANALYZE, value.autoAnalyzeOnMove)
-            .putBoolean(KEY_FLOATING_OVERLAY, value.floatingOverlayEnabled)
             .apply()
     }
 
@@ -159,7 +148,5 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_ENGINE_THREADS = "engine_threads"
         private const val KEY_ORIENTATION_MODE = "orientation_mode"
         private const val KEY_CPU_USAGE_MODE = "cpu_usage_mode"
-        private const val KEY_AUTO_ANALYZE = "auto_analyze_on_move"
-        private const val KEY_FLOATING_OVERLAY = "floating_overlay_enabled"
     }
 }

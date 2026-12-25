@@ -152,6 +152,12 @@ fun AnalysisResultCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error
                 )
+            } else if (isAnalyzing) {
+                Text(
+                    text = "Analyzing position with local Stockfish...",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = PrimaryAccent
+                )
             } else if (analysis != null) {
                 val sideLabel = if (analysis.sideToMove == FenPosition.Side.WHITE) "White" else "Black"
                 Row(
@@ -164,10 +170,7 @@ fun AnalysisResultCard(
                         label = "Eval ($sideLabel)",
                         value = analysis.score?.format() ?: "--"
                     )
-                    MetricColumn(
-                        label = if (isAnalyzing) "Depth (Live)" else "Depth",
-                        value = analysis.depth.toString()
-                    )
+                    MetricColumn(label = "Depth", value = analysis.depth.toString())
                 }
                 if (analysis.pv.isNotEmpty()) {
                     Text(
@@ -179,12 +182,6 @@ fun AnalysisResultCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-            } else if (isAnalyzing) {
-                Text(
-                    text = "Analyzing position with local Stockfish...",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = PrimaryAccent
-                )
             } else {
                 Text(
                     text = "Tap Analyze Position to evaluate with local Stockfish.",

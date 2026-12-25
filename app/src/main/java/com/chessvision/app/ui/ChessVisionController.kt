@@ -8,7 +8,6 @@ import com.chessvision.app.capture.MediaProjectionScreenCaptureController
 import com.chessvision.app.capture.ScreenCaptureController
 import com.chessvision.app.core.AppSettings
 import com.chessvision.app.core.AppSettingsRepository
-import com.chessvision.app.core.BoardArrowGeometry
 import com.chessvision.app.core.BoardEditorManager
 import com.chessvision.app.core.BoardOrientation
 import com.chessvision.app.core.BoardSnapshot
@@ -18,18 +17,12 @@ import com.chessvision.app.core.SquareContent
 import com.chessvision.app.engine.ChessEngine
 import com.chessvision.app.engine.EngineAnalysis
 import com.chessvision.app.engine.EngineStatus
-import com.chessvision.app.overlay.FloatingOverlayManager
-import com.chessvision.app.overlay.OverlayArrowSpec
-import com.chessvision.app.overlay.OverlayArrowUnblender
-import com.chessvision.app.overlay.OverlayController
-import com.chessvision.app.overlay.OverlayRenderState
 import com.chessvision.app.recognition.BoardRecognizer
 import com.chessvision.app.recognition.ChessBoardRecognizer
 import com.chessvision.app.recognition.FrameStabilizer
 import com.chessvision.app.recognition.ModelLoadException
 import com.chessvision.app.recognition.RecognitionPostProcessor
 import com.chessvision.app.recognition.RecognitionResult
-import com.chessvision.app.recognition.StabilizationStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,11 +41,9 @@ import kotlinx.coroutines.sync.withLock
 data class ChessVisionUiState(
     val captureState: CaptureState = CaptureState.IDLE,
     val permissionState: CapturePermissionState = CapturePermissionState.NOT_REQUESTED,
-    val hasOverlayPermission: Boolean = false,
     val captureError: String? = null,
     val recognitionStatus: String = "Ready — tap Start Capture to scan a digital chessboard.",
     val isRecognizing: Boolean = false,
-    val isBoardVisibleOnScreen: Boolean = false,
     val recognitionResult: RecognitionResult? = null,
     val activeFen: FenPosition = FenPosition.SAMPLE_ANALYSIS_POSITION,
     val isSamplePosition: Boolean = true,
@@ -74,14 +65,13 @@ data class ChessVisionUiState(
 
 /**
  * Coordinates screen capture, offline ONNX board recognition, manual board editing,
- * continuous player-side Stockfish auto-analysis, floating overlay rendering, and local settings.
+ * local settings, and Stockfish analysis.
  */
 class ChessVisionController(
     private val settingsRepository: AppSettingsRepository,
     private val captureController: ScreenCaptureController,
     private val recognizer: BoardRecognizer,
-    private val chessEngine: ChessEngine,
-    private var overlayController: OverlayController? = null
+    private val chessEngine: ChessEngine
 ) : AutoCloseable {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -98,28 +88,17 @@ class ChessVisionController(
     private val editorManager = BoardEditorManager(initialSnapshot)
 
     private val _uiState = MutableStateFlow(
-        ChessVisionUiState(
-            settings = settingsRepository.settings.value,
-            hasOverlayPermission = overlayController?.hasOverlayPermission() ?: false
-        )
+        ChessVisionUiState(settings = settingsRepository.settings.value)
     )
     val uiState: StateFlow<ChessVisionUiState> = _uiState.asStateFlow()
 
     private var frameProcessingJob: Job? = null
     private var analysisJob: Job? = null
     private var lastProcessedTimeMs: Long = 0L
-    private var lastAnalyzedKey: String? = null
-    private var userManuallySetPlayerSide: Boolean = false
-    private var consecutiveNoBoardFrames: Int = 0
 
     init {
         observeStateFlows()
         initializeEngineAndModel()
-    }
-
-    internal fun attachOverlayController(controller: OverlayController) {
-        overlayController = controller
-        refreshOverlayPermission()
     }
 
     private fun observeStateFlows() {
@@ -140,15 +119,11 @@ class ChessVisionController(
                         recognitionResult = revalidatedRec
                     )
                 }
-                syncOverlay()
             }
         }
 
         scope.launch {
             captureController.captureState.collect { capState ->
-                if (capState != CaptureState.ACTIVE) {
-                    consecutiveNoBoardFrames = 0
-                }
                 _uiState.update { state ->
                     val statusMsg = when (capState) {
                         CaptureState.IDLE -> if (state.recognitionResult == null && !state.hasManualEdits) {
@@ -169,8 +144,7 @@ class ChessVisionController(
                     state.copy(
                         captureState = capState,
                         recognitionStatus = statusMsg,
-                        isRecognizing = if (capState == CaptureState.ACTIVE) state.isRecognizing else false,
-                        isBoardVisibleOnScreen = if (capState == CaptureState.ACTIVE) state.isBoardVisibleOnScreen else false
+                        isRecognizing = if (capState == CaptureState.ACTIVE) state.isRecognizing else false
                     )
                 }
 
@@ -179,7 +153,6 @@ class ChessVisionController(
                 } else {
                     stopCaptureLoop()
                 }
-                syncOverlay()
             }
         }
 
@@ -198,9 +171,6 @@ class ChessVisionController(
         scope.launch {
             chessEngine.status.collect { engStatus ->
                 _uiState.update { it.copy(engineStatus = engStatus) }
-                if (engStatus == EngineStatus.READY) {
-                    maybeAutoAnalyzeCurrentState(force = false)
-                }
             }
         }
 
@@ -248,36 +218,19 @@ class ChessVisionController(
                 recognitionStatus = message
             )
         }
-        syncOverlay()
     }
 
     fun stopCapture() {
         stopCaptureLoop()
         captureController.stopCapture()
-        overlayController?.hide()
-    }
-
-    fun refreshOverlayPermission() {
-        val granted = overlayController?.hasOverlayPermission() ?: false
-        _uiState.update { it.copy(hasOverlayPermission = granted) }
-        syncOverlay()
-    }
-
-    fun disableFloatingOverlayFromPill() {
-        settingsRepository.update { it.copy(floatingOverlayEnabled = false) }
-        overlayController?.hide()
     }
 
     fun onForeground() {
-        val granted = overlayController?.hasOverlayPermission() ?: false
-        _uiState.update { it.copy(isInBackground = false, hasOverlayPermission = granted) }
-        syncOverlay()
+        _uiState.update { it.copy(isInBackground = false) }
     }
 
     fun onBackground() {
-        val granted = overlayController?.hasOverlayPermission() ?: false
-        _uiState.update { it.copy(isInBackground = true, hasOverlayPermission = granted) }
-        syncOverlay()
+        _uiState.update { it.copy(isInBackground = true) }
     }
 
     private fun startCaptureLoop() {
@@ -329,7 +282,6 @@ class ChessVisionController(
             if (!forceAccept && _uiState.value.hasManualEdits) return@withLock false
 
             val frame = captureController.acquireLatestFrame() ?: return@withLock false
-            val drawnArrowSnapshot = overlayController?.activeDrawnArrow()
 
             try {
                 if (forceAccept) {
@@ -337,18 +289,12 @@ class ChessVisionController(
                 }
                 _uiState.update { it.copy(isRecognizing = true) }
                 val settings = _uiState.value.settings
-                val currentTurn = _uiState.value.sideToMove
+                val turn = _uiState.value.sideToMove
 
                 val candidate = frame.consume { bitmap ->
-                    // Strip our semi-transparent overlay arrow before detection & ONNX classification.
-                    OverlayArrowUnblender.removeOverlayArrowInPlace(
-                        capturedBitmap = bitmap,
-                        drawnArrow = drawnArrowSnapshot,
-                        frameTimestampMs = frame.timestampMs
-                    )
                     recognizer.recognize(
                         bitmap = bitmap,
-                        sideToMove = currentTurn,
+                        sideToMove = turn,
                         confidenceThreshold = settings.confidenceThreshold,
                         orientationMode = settings.orientationMode
                     )
@@ -366,75 +312,37 @@ class ChessVisionController(
                     forceAccept = forceAccept
                 )
 
-                val boardVisibleNow = if (outcome.status == StabilizationStatus.NO_BOARD) {
-                    consecutiveNoBoardFrames++
-                    consecutiveNoBoardFrames < NO_BOARD_HIDE_THRESHOLD
-                } else {
-                    consecutiveNoBoardFrames = 0
-                    true
-                }
-
                 val previousPlacement = _uiState.value.recognitionResult?.placement
-                val rawNextResult = outcome.activeResult
-
-                val effectiveSide = if (rawNextResult != null && !userManuallySetPlayerSide) {
-                    sideForOrientation(rawNextResult.orientation)
-                } else {
-                    _uiState.value.sideToMove
-                }
-
-                val nextResult = rawNextResult?.let { rec ->
-                    if (rec.fen.sideToMove != effectiveSide) {
-                        rec.copy(fen = FenComposer.composeFen(rec.placement, effectiveSide)).also { updated ->
-                            if (outcome.status == StabilizationStatus.STABILIZED) {
-                                stabilizer.updateManually(updated)
-                            }
-                        }
-                    } else {
-                        rec
-                    }
-                }
-
+                val nextResult = outcome.activeResult
                 val placementChanged = nextResult != null && nextResult.placement != previousPlacement
-                val sideChanged = effectiveSide != _uiState.value.sideToMove
 
-                if (nextResult != null && (forceAccept || placementChanged || sideChanged || !editorManager.hasManualEdits)) {
+                if (nextResult != null && (forceAccept || placementChanged || !editorManager.hasManualEdits)) {
                     editorManager.setBaseline(
                         BoardSnapshot(
                             recognitionResult = nextResult,
                             activeFen = nextResult.fen,
                             isSamplePosition = false,
-                            sideToMove = effectiveSide,
+                            sideToMove = nextResult.fen.sideToMove,
                             sampleOrientation = nextResult.orientation
                         )
                     )
                 }
 
-                val shouldClearStaleAnalysis = nextResult != null && !nextResult.plausible
-
                 _uiState.update { state ->
                     state.copy(
                         isRecognizing = false,
-                        isBoardVisibleOnScreen = boardVisibleNow && nextResult != null,
                         modelError = null,
                         recognitionStatus = outcome.message,
                         recognitionResult = nextResult,
                         activeFen = nextResult?.fen ?: state.activeFen,
-                        sideToMove = effectiveSide,
                         isSamplePosition = nextResult == null && state.isSamplePosition,
                         canUndoEdit = editorManager.canUndo,
                         hasManualEdits = editorManager.hasManualEdits,
-                        // Keep the existing arrow visible continuously while Stockfish computes the updated position.
-                        analysisResult = if (shouldClearStaleAnalysis) null else state.analysisResult,
+                        analysisResult = if (placementChanged || forceAccept) null else state.analysisResult,
                         analysisError = if (placementChanged || forceAccept) null else state.analysisError,
                         selectedSquareIndex = if (placementChanged) null else state.selectedSquareIndex
                     )
                 }
-
-                if (nextResult != null && (placementChanged || sideChanged || forceAccept || _uiState.value.analysisResult == null)) {
-                    maybeAutoAnalyzeCurrentState(force = forceAccept)
-                }
-                syncOverlay()
                 true
             } catch (ce: CancellationException) {
                 throw ce
@@ -446,7 +354,6 @@ class ChessVisionController(
                         recognitionStatus = e.message ?: "Recognition model error."
                     )
                 }
-                syncOverlay()
                 false
             } catch (t: Throwable) {
                 _uiState.update {
@@ -455,7 +362,6 @@ class ChessVisionController(
                         recognitionStatus = t.message ?: "Failed to process captured frame."
                     )
                 }
-                syncOverlay()
                 false
             }
         }
@@ -481,18 +387,15 @@ class ChessVisionController(
         if (editedSnapshot === currentSnapshot) return
 
         editedSnapshot.recognitionResult?.let { stabilizer.updateManually(it) }
-        lastAnalyzedKey = null
         applySnapshotToState(
             snapshot = editedSnapshot,
             statusMessage = buildEditedStatusMessage(editedSnapshot)
         )
-        maybeAutoAnalyzeCurrentState(force = true)
     }
 
     fun undoEdit() {
         val previous = editorManager.undo() ?: return
         previous.recognitionResult?.let { stabilizer.updateManually(it) } ?: stabilizer.reset()
-        lastAnalyzedKey = null
         applySnapshotToState(
             snapshot = previous,
             statusMessage = if (editorManager.hasManualEdits) {
@@ -501,57 +404,41 @@ class ChessVisionController(
                 "Restored previous board state."
             }
         )
-        maybeAutoAnalyzeCurrentState(force = true)
     }
 
     fun resetEdits() {
         val base = editorManager.resetChanges()
         base.recognitionResult?.let { stabilizer.updateManually(it) } ?: stabilizer.reset()
-        lastAnalyzedKey = null
         applySnapshotToState(
             snapshot = base,
             statusMessage = "Reset manual edits to original position."
         )
-        maybeAutoAnalyzeCurrentState(force = true)
     }
 
     fun flipBoardOrientation() {
         val state = _uiState.value
         val threshold = state.settings.confidenceThreshold
         val current = state.recognitionResult
-        lastAnalyzedKey = null
         if (current != null) {
             val flipped = RecognitionPostProcessor.flipResultOrientation(current, threshold)
-            val syncedSide = if (!userManuallySetPlayerSide) {
-                sideForOrientation(flipped.orientation)
-            } else {
-                state.sideToMove
-            }
-            val syncedRec = if (flipped.fen.sideToMove != syncedSide) {
-                flipped.copy(fen = FenComposer.composeFen(flipped.placement, syncedSide))
-            } else {
-                flipped
-            }
-            stabilizer.updateManually(syncedRec)
+            stabilizer.updateManually(flipped)
             val nextSnapshot = snapshotFromState(state).copy(
-                recognitionResult = syncedRec,
-                activeFen = syncedRec.fen,
-                sideToMove = syncedSide
+                recognitionResult = flipped,
+                activeFen = flipped.fen
             )
             if (!editorManager.hasManualEdits) {
                 editorManager.setBaseline(nextSnapshot)
             }
             _uiState.update { s ->
                 s.copy(
-                    recognitionResult = syncedRec,
-                    activeFen = syncedRec.fen,
-                    sideToMove = syncedSide,
+                    recognitionResult = flipped,
+                    activeFen = flipped.fen,
+                    analysisResult = null,
                     analysisError = null,
                     selectedSquareIndex = s.selectedSquareIndex?.let { 63 - it },
-                    recognitionStatus = "Board flipped (${syncedRec.orientation.name.lowercase().replace('_', ' ')})."
+                    recognitionStatus = "Board flipped (${flipped.orientation.name.lowercase().replace('_', ' ')})."
                 )
             }
-            maybeAutoAnalyzeCurrentState(force = true)
         } else {
             _uiState.update { s ->
                 val nextOrientation = if (s.sampleOrientation == BoardOrientation.WHITE_BOTTOM) {
@@ -562,12 +449,9 @@ class ChessVisionController(
                 s.copy(sampleOrientation = nextOrientation)
             }
         }
-        syncOverlay()
     }
 
     fun toggleSideToMove() {
-        userManuallySetPlayerSide = true
-        lastAnalyzedKey = null
         _uiState.update { state ->
             val nextTurn = if (state.sideToMove == FenPosition.Side.WHITE) {
                 FenPosition.Side.BLACK
@@ -597,18 +481,14 @@ class ChessVisionController(
                 sideToMove = nextTurn,
                 recognitionResult = updatedRec,
                 activeFen = updatedFen,
+                analysisResult = null,
                 analysisError = null
             )
         }
-        maybeAutoAnalyzeCurrentState(force = true)
-        syncOverlay()
     }
 
     fun useSamplePosition() {
         stabilizer.reset()
-        userManuallySetPlayerSide = false
-        lastAnalyzedKey = null
-        consecutiveNoBoardFrames = 0
         val sample = FenPosition.SAMPLE_ANALYSIS_POSITION
         val sampleSnap = BoardSnapshot(
             recognitionResult = null,
@@ -621,7 +501,6 @@ class ChessVisionController(
         _uiState.update { state ->
             state.copy(
                 recognitionResult = null,
-                isBoardVisibleOnScreen = false,
                 activeFen = sample,
                 isSamplePosition = true,
                 sampleOrientation = BoardOrientation.WHITE_BOTTOM,
@@ -634,7 +513,6 @@ class ChessVisionController(
                 recognitionStatus = "Using sample test FEN (not from screen recognition)."
             )
         }
-        syncOverlay()
     }
 
     fun requestAnalyzePosition() {
@@ -663,68 +541,35 @@ class ChessVisionController(
             }
             return
         }
-        runEngineAnalysis(allowUnreliable = false, isAutoTrigger = false)
+        runEngineAnalysis(allowUnreliable = false)
     }
 
     fun confirmAnalyzeUnreliable() {
         _uiState.update { it.copy(pendingReviewConfirmation = false) }
-        runEngineAnalysis(allowUnreliable = true, isAutoTrigger = false)
+        runEngineAnalysis(allowUnreliable = true)
     }
 
     fun dismissReviewConfirmation() {
         _uiState.update { it.copy(pendingReviewConfirmation = false) }
     }
 
-    private fun maybeAutoAnalyzeCurrentState(force: Boolean) {
-        val state = _uiState.value
-        if (!state.settings.autoAnalyzeOnMove) return
-        if (state.isSamplePosition && !state.hasManualEdits) return
-
-        val rec = state.recognitionResult
-        if (rec != null) {
-            if (!rec.plausible) return
-            val autoConfidenceOk = rec.reliable || rec.meanConfidence >= state.settings.confidenceThreshold
-            if (!autoConfidenceOk) return
-        } else if (!state.activeFen.isPlausibleForChess()) {
-            return
-        }
-
-        val targetKey = analysisKey(state.activeFen.placement, state.sideToMove, state.settings.engineDepth)
-        if (!force && targetKey == lastAnalyzedKey) return
-
-        runEngineAnalysis(allowUnreliable = true, isAutoTrigger = true)
-    }
-
-    private fun runEngineAnalysis(allowUnreliable: Boolean, isAutoTrigger: Boolean) {
-        val initialState = _uiState.value
-        val targetPosition = initialState.activeFen
-        val targetPlacement = targetPosition.placement
-        val playerSide = initialState.sideToMove
-        val settings = initialState.settings
-        val targetKey = analysisKey(targetPlacement, playerSide, settings.engineDepth)
-
-        // Cancel any previous search immediately so the latest board position always wins.
+    private fun runEngineAnalysis(allowUnreliable: Boolean) {
+        if (_uiState.value.isAnalyzing) return
         analysisJob?.cancel()
-        lastAnalyzedKey = targetKey
-
         analysisJob = scope.launch {
             _uiState.update { it.copy(analysisError = null, isAnalyzing = true) }
-            syncOverlay()
             try {
+                val settings = _uiState.value.settings
                 if (chessEngine.status.value != EngineStatus.READY) {
                     val initResult = chessEngine.initialize(threads = settings.engineThreads)
                     if (initResult.isFailure) {
-                        lastAnalyzedKey = null
                         _uiState.update {
                             it.copy(
                                 isAnalyzing = false,
-                                analysisError = if (isAutoTrigger) null else {
-                                    initResult.exceptionOrNull()?.message
-                                        ?: "Failed to start Stockfish engine."
-                                }
+                                analysisError = initResult.exceptionOrNull()?.message
+                                    ?: "Failed to start Stockfish engine."
                             )
                         }
-                        syncOverlay()
                         return@launch
                     }
                 } else {
@@ -732,100 +577,59 @@ class ChessVisionController(
                 }
 
                 val recognition = _uiState.value.recognitionResult
-                if (recognition != null && !recognition.plausible) {
-                    _uiState.update { it.copy(isAnalyzing = false) }
-                    syncOverlay()
-                    return@launch
+                val result = if (recognition != null) {
+                    chessEngine.analyze(
+                        recognition = recognition,
+                        depth = settings.engineDepth,
+                        allowUnreliable = allowUnreliable
+                    )
+                } else {
+                    chessEngine.analyze(
+                        position = _uiState.value.activeFen,
+                        depth = settings.engineDepth
+                    )
                 }
-                if (recognition != null && !recognition.reliable && !allowUnreliable) {
-                    _uiState.update { it.copy(isAnalyzing = false) }
-                    syncOverlay()
-                    return@launch
-                }
-
-                val result = chessEngine.analyzeForPlayerSide(
-                    position = targetPosition,
-                    playerSide = playerSide,
-                    depth = settings.engineDepth,
-                    onProgress = { partial ->
-                        scope.launch {
-                            val live = _uiState.value
-                            if (live.activeFen.placement == targetPlacement && live.sideToMove == playerSide) {
-                                _uiState.update {
-                                    it.copy(
-                                        analysisResult = partial,
-                                        analysisError = null
-                                    )
-                                }
-                                syncOverlay()
-                            }
-                        }
-                    }
-                )
 
                 result.onSuccess { analysis ->
-                    val live = _uiState.value
-                    if (live.activeFen.placement == targetPlacement && live.sideToMove == playerSide) {
-                        _uiState.update {
-                            it.copy(
-                                isAnalyzing = false,
-                                analysisResult = analysis,
-                                analysisError = null
-                            )
-                        }
-                    } else {
-                        _uiState.update { it.copy(isAnalyzing = false) }
-                    }
-                }.onFailure { err ->
-                    lastAnalyzedKey = null
                     _uiState.update {
                         it.copy(
                             isAnalyzing = false,
-                            analysisError = if (isAutoTrigger) null else {
-                                err.message ?: "Engine analysis failed."
-                            }
+                            analysisResult = analysis,
+                            analysisError = null
+                        )
+                    }
+                }.onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isAnalyzing = false,
+                            analysisError = err.message ?: "Engine analysis failed."
                         )
                     }
                 }
-                syncOverlay()
             } catch (ce: CancellationException) {
                 _uiState.update { it.copy(isAnalyzing = false) }
-                syncOverlay()
                 throw ce
             }
         }
     }
 
     fun stopAnalysis() {
-        analysisJob?.cancel()
         scope.launch {
             chessEngine.stop()
         }
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        val before = _uiState.value.settings
         settingsRepository.update(transform)
-        val after = settingsRepository.settings.value
-        if (after.engineDepth != before.engineDepth ||
-            (after.autoAnalyzeOnMove && !before.autoAnalyzeOnMove)
-        ) {
-            lastAnalyzedKey = null
-            maybeAutoAnalyzeCurrentState(force = true)
-        }
-        syncOverlay()
     }
 
     fun resetSettings() {
         settingsRepository.resetDefaults()
-        lastAnalyzedKey = null
-        syncOverlay()
     }
 
     fun releaseForDestroy(isChangingConfigurations: Boolean) {
         analysisJob?.cancel()
         stopCaptureLoop()
-        overlayController?.close()
         if (!isChangingConfigurations) {
             captureController.stopCapture()
         }
@@ -841,51 +645,6 @@ class ChessVisionController(
     override fun close() {
         releaseForDestroy(isChangingConfigurations = false)
     }
-
-    private fun syncOverlay() {
-        val overlay = overlayController ?: return
-        val state = _uiState.value
-        val shouldShow = state.captureState == CaptureState.ACTIVE &&
-            state.isInBackground &&
-            state.settings.floatingOverlayEnabled &&
-            state.hasOverlayPermission
-
-        if (!shouldShow) {
-            overlay.update(OverlayRenderState(visible = false))
-            return
-        }
-
-        val rec = state.recognitionResult
-        val parsedMove = BoardArrowGeometry.parseUciMove(state.analysisResult?.bestMove)
-        val arrowSpec = if (state.isBoardVisibleOnScreen && rec != null && parsedMove != null) {
-            OverlayArrowSpec(
-                corners = rec.corners,
-                frameWidth = rec.frameWidth,
-                frameHeight = rec.frameHeight,
-                orientation = rec.orientation,
-                move = parsedMove
-            )
-        } else {
-            null
-        }
-
-        overlay.update(
-            OverlayRenderState(
-                visible = true,
-                arrow = arrowSpec,
-                playerSide = state.sideToMove,
-                moveLabel = parsedMove?.formatted(),
-                evalLabel = state.analysisResult?.score?.format(),
-                isAnalyzing = state.isAnalyzing
-            )
-        )
-    }
-
-    private fun sideForOrientation(orientation: BoardOrientation): FenPosition.Side =
-        if (orientation == BoardOrientation.BLACK_BOTTOM) FenPosition.Side.BLACK else FenPosition.Side.WHITE
-
-    private fun analysisKey(placement: String, side: FenPosition.Side, depth: Int): String =
-        "$placement|${side.fenToken}|$depth"
 
     private fun snapshotFromState(state: ChessVisionUiState): BoardSnapshot {
         return BoardSnapshot(
@@ -907,11 +666,11 @@ class ChessVisionController(
                 sampleOrientation = snapshot.sampleOrientation,
                 canUndoEdit = editorManager.canUndo,
                 hasManualEdits = editorManager.hasManualEdits,
+                analysisResult = null,
                 analysisError = null,
                 recognitionStatus = statusMessage
             )
         }
-        syncOverlay()
     }
 
     private fun buildEditedStatusMessage(snapshot: BoardSnapshot): String {
@@ -926,24 +685,14 @@ class ChessVisionController(
     }
 
     companion object {
-        private const val NO_BOARD_HIDE_THRESHOLD = 2
-
         fun create(context: Context): ChessVisionController {
             val appContext = context.applicationContext
-            lateinit var controller: ChessVisionController
-            val overlay = FloatingOverlayManager(
-                context = appContext,
-                onTogglePlayerSide = { controller.toggleSideToMove() },
-                onDismissOverlay = { controller.disableFloatingOverlayFromPill() }
-            )
-            controller = ChessVisionController(
+            return ChessVisionController(
                 settingsRepository = AppSettingsRepository(appContext),
                 captureController = MediaProjectionScreenCaptureController(appContext),
                 recognizer = ChessBoardRecognizer.create(appContext),
-                chessEngine = ChessEngine.forContext(appContext),
-                overlayController = overlay
+                chessEngine = ChessEngine.forContext(appContext)
             )
-            return controller
         }
     }
 }

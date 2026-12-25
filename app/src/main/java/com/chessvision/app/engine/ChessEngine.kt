@@ -1,23 +1,18 @@
 package com.chessvision.app.engine
 
 import android.content.Context
-import com.chessvision.app.core.ChessAttackDetector
-import com.chessvision.app.core.FenComposer
 import com.chessvision.app.core.FenPosition
 import com.chessvision.app.recognition.RecognitionResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -184,9 +179,8 @@ class ChessEngine(
     suspend fun analyze(
         position: FenPosition,
         depth: Int = DEFAULT_ANALYSIS_DEPTH,
-        timeoutMs: Long = DEFAULT_ANALYSIS_TIMEOUT_MS,
-        onProgress: ((EngineAnalysis) -> Unit)? = null
-    ): Result<EngineAnalysis> = analyze(position.value, depth, timeoutMs, onProgress)
+        timeoutMs: Long = DEFAULT_ANALYSIS_TIMEOUT_MS
+    ): Result<EngineAnalysis> = analyze(position.value, depth, timeoutMs)
 
     /**
      * Runs a UCI position analysis for a [RecognitionResult] after verifying plausibility and
@@ -196,8 +190,7 @@ class ChessEngine(
         recognition: RecognitionResult,
         depth: Int = DEFAULT_ANALYSIS_DEPTH,
         timeoutMs: Long = DEFAULT_ANALYSIS_TIMEOUT_MS,
-        allowUnreliable: Boolean = false,
-        onProgress: ((EngineAnalysis) -> Unit)? = null
+        allowUnreliable: Boolean = false
     ): Result<EngineAnalysis> {
         if (!recognition.plausible) {
             return Result.failure(
@@ -213,56 +206,7 @@ class ChessEngine(
                 )
             )
         }
-        return analyze(recognition.fen.value, depth, timeoutMs, onProgress)
-    }
-
-    /**
-     * Continuously analyzes [position] specifically for [playerSide], always returning only
-     * [playerSide]'s best move and never exposing opponent best-move suggestions.
-     *
-     * When the opponent's king is not currently in check, Stockfish evaluates [position] directly
-     * with [playerSide] to move (so an arrow stays available even right after [playerSide] moved).
-     * When [playerSide] has just delivered check (making [playerSide]-to-move illegal in UCI),
-     * Stockfish evaluates internally from the opponent's forced reply and extracts only
-     * [playerSide]'s follow-up move (`pv[1]`) with perspective-adjusted score.
-     */
-    suspend fun analyzeForPlayerSide(
-        position: FenPosition,
-        playerSide: FenPosition.Side,
-        depth: Int = DEFAULT_ANALYSIS_DEPTH,
-        timeoutMs: Long = DEFAULT_ANALYSIS_TIMEOUT_MS,
-        onProgress: ((EngineAnalysis) -> Unit)? = null
-    ): Result<EngineAnalysis> {
-        val opponentSide = ChessAttackDetector.opponent(playerSide)
-        val opponentInCheck = ChessAttackDetector.isKingInCheck(position.squares, opponentSide)
-        if (!opponentInCheck) {
-            val playerFen = if (position.sideToMove == playerSide) {
-                position
-            } else {
-                FenComposer.composeFen(position.placement, playerSide)
-            }
-            return analyze(playerFen.value, depth, timeoutMs, onProgress)
-        }
-
-        // Opponent king is in check: UCI requires opponent to move first; extract only playerSide's follow-up.
-        val opponentFen = if (position.sideToMove == opponentSide) {
-            position
-        } else {
-            FenComposer.composeFen(position.placement, opponentSide)
-        }
-        return analyze(
-            fen = opponentFen.value,
-            depth = depth,
-            timeoutMs = timeoutMs,
-            onProgress = onProgress?.let { callback ->
-                { raw ->
-                    val projected = projectPlayerFollowUp(raw, playerSide)
-                    if (projected.bestMove != NO_MOVE) {
-                        callback(projected)
-                    }
-                }
-            }
-        ).map { raw -> projectPlayerFollowUp(raw, playerSide) }
+        return analyze(recognition.fen.value, depth, timeoutMs)
     }
 
     /**
@@ -271,8 +215,7 @@ class ChessEngine(
     suspend fun analyze(
         fen: String,
         depth: Int = DEFAULT_ANALYSIS_DEPTH,
-        timeoutMs: Long = DEFAULT_ANALYSIS_TIMEOUT_MS,
-        onProgress: ((EngineAnalysis) -> Unit)? = null
+        timeoutMs: Long = DEFAULT_ANALYSIS_TIMEOUT_MS
     ): Result<EngineAnalysis> = withContext(ioDispatcher) {
         val position = try {
             FenPosition.parsePlayable(fen)
@@ -296,20 +239,12 @@ class ChessEngine(
             try {
                 val result = coroutineScope {
                     var timedOut = false
-                    var finishedNormally = false
-
-                    // Fires immediately when the coroutine enters the CANCELLING state so a
-                    // blocking readLine() is unblocked right away by sending UCI "stop".
-                    val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
-                        try {
-                            awaitCancellation()
-                        } finally {
-                            if (!finishedNormally && isProcessAlive()) {
-                                runCatching { sendLine("stop") }
-                            }
+                    val callerJob = coroutineContext.job
+                    val completionHandle = callerJob.invokeOnCompletion { cause ->
+                        if (cause != null && isProcessAlive()) {
+                            runCatching { sendLine("stop") }
                         }
                     }
-
                     val timeoutWatchdog = launch {
                         delay(timeoutMs)
                         timedOut = true
@@ -324,66 +259,35 @@ class ChessEngine(
                     }
 
                     try {
-                        currentCoroutineContext().ensureActive()
                         sendLine("position fen ${position.value}")
                         sendLine("go depth $depth")
 
                         var latestDepth = 0
                         var latestScore: EvaluationScore? = null
                         var latestPv: List<String> = emptyList()
-                        var lastEmittedDepth = 0
-                        var lastEmittedMove: String? = null
-                        val minProgressDepth = minOf(depth, MIN_PROGRESS_DEPTH)
 
                         val currentReader = reader ?: throw IOException("Engine reader is closed.")
                         while (true) {
-                            currentCoroutineContext().ensureActive()
                             val line = try {
                                 currentReader.readLine()
                             } catch (ioe: IOException) {
-                                currentCoroutineContext().ensureActive()
                                 if (timedOut) {
                                     throw IOException("Stockfish analysis timed out after ${timeoutMs}ms.", ioe)
                                 }
                                 throw ioe
-                            } ?: run {
-                                currentCoroutineContext().ensureActive()
-                                throw IOException(
-                                    if (timedOut) {
-                                        "Stockfish analysis timed out after ${timeoutMs}ms."
-                                    } else {
-                                        "Stockfish process terminated unexpectedly."
-                                    }
-                                )
-                            }
-
-                            currentCoroutineContext().ensureActive()
+                            } ?: throw IOException(
+                                if (timedOut) {
+                                    "Stockfish analysis timed out after ${timeoutMs}ms."
+                                } else {
+                                    "Stockfish process terminated unexpectedly."
+                                }
+                            )
 
                             UciOutputParser.parseInfo(line)?.let { info ->
                                 if (info.depth >= latestDepth) {
                                     latestDepth = info.depth
                                     if (info.score != null) latestScore = info.score
                                     if (info.pv.isNotEmpty()) latestPv = info.pv
-
-                                    val liveMove = latestPv.firstOrNull()
-                                    if (onProgress != null &&
-                                        liveMove != null &&
-                                        latestDepth >= minProgressDepth &&
-                                        (latestDepth > lastEmittedDepth || liveMove != lastEmittedMove)
-                                    ) {
-                                        lastEmittedDepth = latestDepth
-                                        lastEmittedMove = liveMove
-                                        onProgress(
-                                            EngineAnalysis(
-                                                bestMove = liveMove,
-                                                ponderMove = latestPv.getOrNull(1),
-                                                depth = latestDepth,
-                                                score = latestScore,
-                                                pv = latestPv,
-                                                sideToMove = position.sideToMove
-                                            )
-                                        )
-                                    }
                                 }
                             }
 
@@ -392,7 +296,6 @@ class ChessEngine(
                                 if (timedOut) {
                                     throw IOException("Stockfish analysis timed out after ${timeoutMs}ms.")
                                 }
-                                finishedNormally = true
                                 return@coroutineScope EngineAnalysis(
                                     bestMove = bestMove.first,
                                     ponderMove = bestMove.second,
@@ -406,9 +309,8 @@ class ChessEngine(
                         @Suppress("UNREACHABLE_CODE")
                         error("Unreachable")
                     } finally {
-                        finishedNormally = true
                         timeoutWatchdog.cancel()
-                        cancelWatcher.cancel()
+                        completionHandle.dispose()
                     }
                 }
                 Result.success(result)
@@ -416,22 +318,11 @@ class ChessEngine(
                 withContext(NonCancellable) {
                     if (isProcessAlive()) {
                         runCatching { sendLine("stop") }
-                        // Verify stdout is cleanly synchronized before releasing commandMutex,
-                        // with a process-killing watchdog so a hung engine can never stall readLine().
+                        // Verify stdout is cleanly synchronized before releasing commandMutex.
                         val drained = runCatching {
-                            coroutineScope {
-                                val drainWatchdog = launch {
-                                    delay(STOP_GRACE_MS)
-                                    if (isProcessAlive()) {
-                                        cleanupProcessLocked()
-                                    }
-                                }
-                                try {
-                                    sendLine("isready")
-                                    readUntilPrefix("readyok")
-                                } finally {
-                                    drainWatchdog.cancel()
-                                }
+                            withTimeout(STOP_GRACE_MS) {
+                                sendLine("isready")
+                                readUntilPrefix("readyok")
                             }
                         }.isSuccess
                         if (!drained) {
@@ -517,28 +408,6 @@ class ChessEngine(
         process = null
     }
 
-    private fun projectPlayerFollowUp(
-        opponentAnalysis: EngineAnalysis,
-        playerSide: FenPosition.Side
-    ): EngineAnalysis {
-        val playerFollowUp = opponentAnalysis.pv.getOrNull(1)
-            ?: opponentAnalysis.ponderMove
-            ?: NO_MOVE
-        val playerPv = when {
-            opponentAnalysis.pv.size > 1 -> opponentAnalysis.pv.drop(1)
-            playerFollowUp != NO_MOVE -> listOf(playerFollowUp)
-            else -> emptyList()
-        }
-        return EngineAnalysis(
-            bestMove = playerFollowUp,
-            ponderMove = playerPv.getOrNull(1),
-            depth = opponentAnalysis.depth,
-            score = opponentAnalysis.score?.negate(),
-            pv = playerPv,
-            sideToMove = playerSide
-        )
-    }
-
     companion object {
         const val STOCKFISH_LIB_NAME = "libstockfish.so"
         const val DEFAULT_ANALYSIS_DEPTH = 10
@@ -547,8 +416,6 @@ class ChessEngine(
         const val DEFAULT_INIT_TIMEOUT_MS = 10_000L
         const val DEFAULT_READY_TIMEOUT_MS = 5_000L
         const val DEFAULT_ANALYSIS_TIMEOUT_MS = 30_000L
-        const val MIN_PROGRESS_DEPTH = 4
-        const val NO_MOVE = "(none)"
         private const val STOP_GRACE_MS = 1_000L
 
         fun forContext(context: Context): ChessEngine {

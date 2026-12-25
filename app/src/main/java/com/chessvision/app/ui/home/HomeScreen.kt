@@ -17,7 +17,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -28,7 +27,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -54,11 +52,7 @@ import com.chessvision.app.ui.components.InteractiveChessBoard
 import com.chessvision.app.ui.components.SelectedSquareInspector
 import com.chessvision.app.ui.components.SquareEditorPanel
 import com.chessvision.app.ui.settings.SettingsDialog
-import com.chessvision.app.ui.theme.BorderSubtle
-import com.chessvision.app.ui.theme.PrimaryAccent
-import com.chessvision.app.ui.theme.StatusInitializing
 import com.chessvision.app.ui.theme.StatusOffline
-import com.chessvision.app.ui.theme.SurfaceDark
 import com.chessvision.app.ui.theme.TextSecondary
 
 /**
@@ -72,7 +66,6 @@ fun HomeScreen(
     onStartCaptureClick: () -> Unit,
     onStopCaptureClick: () -> Unit,
     onRescanClick: () -> Unit,
-    onRequestOverlayPermission: () -> Unit,
     onSquareClick: (Int) -> Unit,
     onEditSquare: (SquareContent) -> Unit,
     onUndoEditClick: () -> Unit,
@@ -254,65 +247,6 @@ fun HomeScreen(
                     }
                 }
 
-                // Floating Overlay Arrow Permission / Live Auto-Analyze Status
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    color = SurfaceDark,
-                    border = BorderStroke(
-                        1.dp,
-                        if (uiState.settings.floatingOverlayEnabled && !uiState.hasOverlayPermission) {
-                            StatusInitializing
-                        } else {
-                            BorderSubtle
-                        }
-                    )
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            val overlayTitle = when {
-                                !uiState.settings.floatingOverlayEnabled -> "Floating Arrow: Off"
-                                uiState.hasOverlayPermission -> "Floating Arrow: Ready"
-                                else -> "Floating Arrow: Permission Needed"
-                            }
-                            val autoSub = if (uiState.settings.autoAnalyzeOnMove) {
-                                "Auto-analyze ON — continuously shows your best move"
-                            } else {
-                                "Auto-analyze OFF — tap Analyze Position manually"
-                            }
-                            Text(
-                                text = overlayTitle,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Medium,
-                                color = when {
-                                    uiState.settings.floatingOverlayEnabled && uiState.hasOverlayPermission -> PrimaryAccent
-                                    uiState.settings.floatingOverlayEnabled -> StatusInitializing
-                                    else -> TextSecondary
-                                }
-                            )
-                            Text(
-                                text = autoSub,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextSecondary
-                            )
-                        }
-                        if (uiState.settings.floatingOverlayEnabled && !uiState.hasOverlayPermission) {
-                            TextButton(onClick = onRequestOverlayPermission) {
-                                Text("Enable Overlay")
-                            }
-                        }
-                    }
-                }
-
                 // Interactive 8x8 Chessboard
                 InteractiveChessBoard(
                     squares = boardSquares,
@@ -359,12 +293,12 @@ fun HomeScreen(
                         onClick = onToggleSideClick,
                         shape = RoundedCornerShape(8.dp)
                     ) {
-                        val playSideText = if (uiState.sideToMove == FenPosition.Side.WHITE) {
-                            "Play: White"
+                        val turnText = if (uiState.sideToMove == FenPosition.Side.WHITE) {
+                            "Turn: White"
                         } else {
-                            "Play: Black"
+                            "Turn: Black"
                         }
-                        Text(playSideText, style = MaterialTheme.typography.labelMedium)
+                        Text(turnText, style = MaterialTheme.typography.labelMedium)
                     }
                     OutlinedButton(
                         onClick = onUndoEditClick,
