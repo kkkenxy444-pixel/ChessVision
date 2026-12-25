@@ -1,6 +1,7 @@
 package com.chessvision.app.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,12 +28,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.drawscope.Fill
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.chessvision.app.core.BoardArrowGeometry
 import com.chessvision.app.core.BoardOrientation
+import com.chessvision.app.core.BoardRectF
 import com.chessvision.app.core.SquareContent
+import com.chessvision.app.overlay.OverlayArrowPolygonBuilder
 import com.chessvision.app.ui.theme.BoardDarkSquare
 import com.chessvision.app.ui.theme.BoardLightSquare
 import com.chessvision.app.ui.theme.BorderSubtle
@@ -64,7 +71,7 @@ private val BLACK_EDITOR_PIECES = listOf(
 
 /**
  * Interactive 8x8 chessboard displaying recognized, edited, or sample squares,
- * low-confidence and manual-edit highlights, Stockfish best-move indicators,
+ * low-confidence and manual-edit highlights, Stockfish best-move arrow and square indicators,
  * orientation coordinates (a–h / 1–8), and tap-to-inspect/edit support.
  */
 @Composable
@@ -79,7 +86,7 @@ fun InteractiveChessBoard(
     onSquareClick: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val bestMoveIndices = parseMoveIndices(bestMove)
+    val parsedBestMove = BoardArrowGeometry.parseUciMove(bestMove)
 
     Surface(
         modifier = modifier
@@ -89,81 +96,115 @@ fun InteractiveChessBoard(
         color = SurfaceDark,
         border = BorderStroke(1.dp, BorderSubtle)
     ) {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(4.dp)
         ) {
-            for (visualRow in 0 until 8) {
-                val rank = if (orientation == BoardOrientation.WHITE_BOTTOM) 7 - visualRow else visualRow
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                ) {
-                    for (visualCol in 0 until 8) {
-                        val file = if (orientation == BoardOrientation.WHITE_BOTTOM) visualCol else 7 - visualCol
-                        val squareIdx = rank * 8 + file
-                        val piece = squares.getOrElse(squareIdx) { SquareContent.EMPTY }
-                        val isManual = manualOverrideMask?.getOrNull(squareIdx) == true
-                        val confidence = if (isManual) null else squareConfidences?.getOrNull(squareIdx)
-                        val isLight = (rank + file) % 2 == 1
-                        val isSelected = selectedSquareIndex == squareIdx
-                        val isLowConfidence = !isManual &&
-                            confidence != null &&
-                            confidence >= 0f &&
-                            confidence < confidenceThreshold
-                        val isBestMoveSquare = squareIdx == bestMoveIndices?.first ||
-                            squareIdx == bestMoveIndices?.second
+            Column(
+                modifier = Modifier.fillMaxSize()
+            ) {
+                for (visualRow in 0 until 8) {
+                    val rank = if (orientation == BoardOrientation.WHITE_BOTTOM) 7 - visualRow else visualRow
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                    ) {
+                        for (visualCol in 0 until 8) {
+                            val file = if (orientation == BoardOrientation.WHITE_BOTTOM) visualCol else 7 - visualCol
+                            val squareIdx = rank * 8 + file
+                            val piece = squares.getOrElse(squareIdx) { SquareContent.EMPTY }
+                            val isManual = manualOverrideMask?.getOrNull(squareIdx) == true
+                            val confidence = if (isManual) null else squareConfidences?.getOrNull(squareIdx)
+                            val isLight = (rank + file) % 2 == 1
+                            val isSelected = selectedSquareIndex == squareIdx
+                            val isLowConfidence = !isManual &&
+                                confidence != null &&
+                                confidence >= 0f &&
+                                confidence < confidenceThreshold
+                            val isBestMoveSquare = parsedBestMove != null &&
+                                (squareIdx == parsedBestMove.fromIndex || squareIdx == parsedBestMove.toIndex)
 
-                        val baseColor = if (isLight) BoardLightSquare else BoardDarkSquare
-                        val bgColor = if (isBestMoveSquare) {
-                            blendTint(baseColor, PrimaryAccent, 0.28f)
-                        } else {
-                            baseColor
+                            val baseColor = if (isLight) BoardLightSquare else BoardDarkSquare
+                            val bgColor = if (isBestMoveSquare) {
+                                blendTint(baseColor, PrimaryAccent, 0.24f)
+                            } else {
+                                baseColor
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .background(bgColor)
+                                    .then(
+                                        when {
+                                            isSelected -> Modifier.border(2.dp, PrimaryAccent)
+                                            isManual -> Modifier.border(1.5.dp, ManualEditAccent)
+                                            isLowConfidence -> Modifier.border(1.5.dp, StatusInitializing)
+                                            else -> Modifier
+                                        }
+                                    )
+                                    .clickable { onSquareClick(squareIdx) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (visualCol == 0) {
+                                    Text(
+                                        text = ('1' + rank).toString(),
+                                        fontSize = 9.sp,
+                                        color = TextSecondary.copy(alpha = 0.85f),
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .padding(start = 2.dp, top = 1.dp)
+                                    )
+                                }
+                                if (visualRow == 7) {
+                                    Text(
+                                        text = ('a' + file).toString(),
+                                        fontSize = 9.sp,
+                                        color = TextSecondary.copy(alpha = 0.85f),
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(end = 2.dp, bottom = 1.dp)
+                                    )
+                                }
+
+                                if (piece.isPiece) {
+                                    PieceGlyph(piece = piece)
+                                }
+                            }
                         }
+                    }
+                }
+            }
 
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .background(bgColor)
-                                .then(
-                                    when {
-                                        isSelected -> Modifier.border(2.dp, PrimaryAccent)
-                                        isManual -> Modifier.border(1.5.dp, ManualEditAccent)
-                                        isLowConfidence -> Modifier.border(1.5.dp, StatusInitializing)
-                                        else -> Modifier
-                                    }
-                                )
-                                .clickable { onSquareClick(squareIdx) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (visualCol == 0) {
-                                Text(
-                                    text = ('1' + rank).toString(),
-                                    fontSize = 9.sp,
-                                    color = TextSecondary.copy(alpha = 0.85f),
-                                    modifier = Modifier
-                                        .align(Alignment.TopStart)
-                                        .padding(start = 2.dp, top = 1.dp)
-                                )
+            if (parsedBestMove != null) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val boardRect = BoardRectF(0f, 0f, size.width, size.height)
+                    val vertices = OverlayArrowPolygonBuilder.buildForMove(
+                        move = parsedBestMove,
+                        orientation = orientation,
+                        boardRect = boardRect
+                    )
+                    if (vertices.isNotEmpty()) {
+                        val arrowPath = Path().apply {
+                            moveTo(vertices[0].x, vertices[0].y)
+                            for (i in 1 until vertices.size) {
+                                lineTo(vertices[i].x, vertices[i].y)
                             }
-                            if (visualRow == 7) {
-                                Text(
-                                    text = ('a' + file).toString(),
-                                    fontSize = 9.sp,
-                                    color = TextSecondary.copy(alpha = 0.85f),
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .padding(end = 2.dp, bottom = 1.dp)
-                                )
-                            }
-
-                            if (piece.isPiece) {
-                                PieceGlyph(piece = piece)
-                            }
+                            close()
                         }
+                        drawPath(
+                            path = arrowPath,
+                            color = PrimaryAccent.copy(alpha = 0.72f),
+                            style = Fill
+                        )
+                        drawPath(
+                            path = arrowPath,
+                            color = Color(0xFF052E16).copy(alpha = 0.55f),
+                            style = Stroke(width = 1.5.dp.toPx())
+                        )
                     }
                 }
             }
@@ -379,16 +420,6 @@ private fun readablePieceName(piece: SquareContent): String = when (piece) {
     SquareContent.BLACK_BISHOP -> "Black Bishop"
     SquareContent.BLACK_KNIGHT -> "Black Knight"
     SquareContent.BLACK_PAWN -> "Black Pawn"
-}
-
-private fun parseMoveIndices(uciMove: String?): Pair<Int, Int>? {
-    if (uciMove == null || uciMove.length < 4) return null
-    val f1 = uciMove[0] - 'a'
-    val r1 = uciMove[1] - '1'
-    val f2 = uciMove[2] - 'a'
-    val r2 = uciMove[3] - '1'
-    if (f1 !in 0..7 || r1 !in 0..7 || f2 !in 0..7 || r2 !in 0..7) return null
-    return SquareContent.rankFileToIndex(r1, f1) to SquareContent.rankFileToIndex(r2, f2)
 }
 
 private fun blendTint(base: Color, tint: Color, alpha: Float): Color {

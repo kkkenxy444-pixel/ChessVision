@@ -24,28 +24,36 @@ object DisplayMetricsCompat {
 
     private const val MAX_CAPTURE_DIM = 1600
 
-    fun currentCaptureMetrics(context: Context): CaptureMetrics {
+    fun currentRawDisplaySize(context: Context): Pair<Int, Int> {
         val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val rawWidth: Int
         val rawHeight: Int
-        val densityDpi: Int
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bounds = windowManager.maximumWindowMetrics.bounds
             rawWidth = bounds.width()
             rawHeight = bounds.height()
-            densityDpi = context.resources.configuration.densityDpi
         } else {
             val dm = DisplayMetrics()
             @Suppress("DEPRECATION")
             windowManager.defaultDisplay.getRealMetrics(dm)
             rawWidth = dm.widthPixels
             rawHeight = dm.heightPixels
-            densityDpi = dm.densityDpi
+        }
+        return max(1, rawWidth) to max(1, rawHeight)
+    }
+
+    fun currentCaptureMetrics(context: Context): CaptureMetrics {
+        val (safeW, safeH) = currentRawDisplaySize(context)
+        val densityDpi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            context.resources.configuration.densityDpi
+        } else {
+            val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(dm)
+            dm.densityDpi
         }
 
-        val safeW = max(1, rawWidth)
-        val safeH = max(1, rawHeight)
         val longest = max(safeW, safeH)
         val scale = if (longest > MAX_CAPTURE_DIM) MAX_CAPTURE_DIM.toFloat() / longest else 1f
         val scaledW = max(1, (safeW * scale).roundToInt())

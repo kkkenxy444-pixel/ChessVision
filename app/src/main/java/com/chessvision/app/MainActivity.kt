@@ -1,9 +1,12 @@
 package com.chessvision.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -19,7 +22,7 @@ import com.chessvision.app.ui.theme.ChessVisionTheme
 
 /**
  * Entry point activity hosting the ChessVision Compose UI and coordinating screen capture,
- * offline ONNX board recognition, manual board editing, and Stockfish engine lifecycle.
+ * offline ONNX board recognition, floating overlay arrow, manual board editing, and Stockfish lifecycle.
  */
 class MainActivity : ComponentActivity() {
 
@@ -29,6 +32,12 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         controller.onCapturePermissionResult(result.resultCode, result.data)
+    }
+
+    private val overlayPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        controller.refreshOverlayPermission()
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -61,6 +70,7 @@ class MainActivity : ComponentActivity() {
                     onStartCaptureClick = { requestScreenCaptureWithNotificationCheck() },
                     onStopCaptureClick = { controller.stopCapture() },
                     onRescanClick = { controller.rescanNow() },
+                    onRequestOverlayPermission = { requestOverlayPermission() },
                     onSquareClick = { idx -> controller.selectSquare(idx) },
                     onEditSquare = { content -> controller.editSelectedSquare(content) },
                     onUndoEditClick = { controller.undoEdit() },
@@ -76,6 +86,16 @@ class MainActivity : ComponentActivity() {
                     onResetSettings = { controller.resetSettings() }
                 )
             }
+        }
+    }
+
+    private fun requestOverlayPermission() {
+        runCatching {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            overlayPermissionLauncher.launch(intent)
         }
     }
 

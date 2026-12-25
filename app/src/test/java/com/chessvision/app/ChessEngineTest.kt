@@ -228,4 +228,148 @@ class ChessEngineTest {
 
         engine.close()
     }
+
+    @Test
+    fun `analyze streams progressive live updates via onProgress callback`() = runTest {
+        val script = tempFolder.newFile("streaming_stockfish.sh")
+        script.writeText(
+            """
+            #!/bin/sh
+            while IFS= read -r line; do
+              case "${'$'}line" in
+                uci) echo "uciok" ;;
+                isready) echo "readyok" ;;
+                go*)
+                  echo "info depth 2 score cp 10 pv d2d4 d7d5"
+                  echo "info depth 4 score cp 25 pv e2e4 e7e5"
+                  echo "info depth 6 score cp 38 pv e2e4 c7c5 g1f3"
+                  echo "bestmove e2e4 ponder c7c5"
+                  ;;
+                quit) exit 0 ;;
+              esac
+            done
+            """.trimIndent() + "\n"
+        )
+        script.setExecutable(true)
+
+        val engine = ChessEngine(script)
+        assertTrue(engine.initialize().isSuccess)
+
+        val progressEvents = mutableListOf<Pair<Int, String>>()
+        val result = engine.analyze(
+            fen = FenPosition.STARTING_POSITION.value,
+            depth = 6,
+            onProgress = { partial -> progressEvents.add(partial.depth to partial.bestMove) }
+        )
+
+        assertTrue(result.isSuccess)
+        assertEquals(listOf(4 to "e2e4", 6 to "e2e4"), progressEvents)
+        assertEquals("e2e4", result.getOrThrow().bestMove)
+
+        engine.close()
+    }
+
+    @Test
+    fun `analyzeForPlayerSide evaluates player side directly after player moves when opponent is not in check`() = runTest {
+        val script = tempFolder.newFile("player_side_stockfish.sh")
+        script.writeText(
+            """
+            #!/bin/sh
+            last_pos=""
+            while IFS= read -r line; do
+              case "${'$'}line" in
+                uci) echo "uciok" ;;
+                isready) echo "readyok" ;;
+                position*) last_pos="${'$'}line" ;;
+                go*)
+                  case "${'$'}last_pos" in
+                    *" w "*)
+                      echo "info depth 6 score cp 120 pv g1f3"
+                      echo "bestmove g1f3"
+                      ;;
+                    *" b "*)
+                      echo "info depth 6 score cp -120 pv e7e5 g1f3"
+                      echo "bestmove e7e5 ponder g1f3"
+                      ;;
+                  esac
+                  ;;
+                quit) exit 0 ;;
+              esac
+            done
+            """.trimIndent() + "\n"
+        )
+        script.setExecutable(true)
+
+        val engine = ChessEngine(script)
+        assertTrue(engine.initialize().isSuccess)
+
+        // Even though the FEN currently says 'b' (right after White moved e4), analyzeForPlayerSide(WHITE)
+        // must evaluate with White to move so only White's move is shown while waiting for Black.
+        val afterWhiteE4 = FenPosition("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
+        val res = engine.analyzeForPlayerSide(
+            position = afterWhiteE4,
+            playerSide = FenPosition.Side.WHITE,
+            depth = 6
+        )
+
+        assertTrue(res.isSuccess)
+        val analysis = res.getOrThrow()
+        assertEquals("g1f3", analysis.bestMove)
+        assertEquals(FenPosition.Side.WHITE, analysis.sideToMove)
+        assertEquals(EvaluationScore.Centipawns(120), analysis.score)
+
+        engine.close()
+    }
+
+    @Test
+    fun `analyzeForPlayerSide safely extracts only player follow-up when player just delivered check`() = runTest {
+        val script = tempFolder.newFile("check_fallback_stockfish.sh")
+        script.writeText(
+            """
+            #!/bin/sh
+            last_pos=""
+            while IFS= read -r line; do
+              case "${'$'}line" in
+                uci) echo "uciok" ;;
+                isready) echo "readyok" ;;
+                position*) last_pos="${'$'}line" ;;
+                go*)
+                  case "${'$'}last_pos" in
+                    *" b "*)
+                      echo "info depth 6 score cp -240 pv g7g6 h5e5"
+                      echo "bestmove g7g6 ponder h5e5"
+                      ;;
+                    *)
+                      echo "bestmove (none)"
+                      ;;
+                  esac
+                  ;;
+                quit) exit 0 ;;
+              esac
+            done
+            """.trimIndent() + "\n"
+        )
+        script.setExecutable(true)
+
+        val engine = ChessEngine(script)
+        assertTrue(engine.initialize().isSuccess)
+
+        // White queen on h5 just gave check to Black king on e8 (f7 pawn missing).
+        val whiteGaveCheck = FenPosition("rnbqkbnr/ppppp1pp/8/7Q/4P3/8/PPPP1PPP/RNB1KBNR w KQkq - 0 1")
+        val res = engine.analyzeForPlayerSide(
+            position = whiteGaveCheck,
+            playerSide = FenPosition.Side.WHITE,
+            depth = 6
+        )
+
+        assertTrue(res.isSuccess)
+        val analysis = res.getOrThrow()
+        // Must NEVER expose opponent's g7g6; returns only White's follow-up h5e5 with White-perspective eval (+2.40).
+        assertEquals("h5e5", analysis.bestMove)
+        assertEquals(FenPosition.Side.WHITE, analysis.sideToMove)
+        assertEquals(EvaluationScore.Centipawns(240), analysis.score)
+        assertEquals(listOf("h5e5"), analysis.pv)
+
+        engine.close()
+    }
 }

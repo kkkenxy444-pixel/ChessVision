@@ -12,9 +12,11 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -25,7 +27,7 @@ import kotlin.math.roundToInt
 
 /**
  * Local settings dialog controlling capture cadence, confidence floor, Stockfish parameters,
- * orientation mode, and CPU throttling.
+ * continuous auto-analysis, floating overlay arrow, orientation mode, and CPU throttling.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -51,6 +53,24 @@ fun SettingsDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                SettingToggleRow(
+                    title = "Auto-Analyze on Move",
+                    subtitle = "Continuously update your best-move arrow whenever the board changes",
+                    checked = settings.autoAnalyzeOnMove,
+                    onCheckedChange = { enabled ->
+                        onUpdateSettings { it.copy(autoAnalyzeOnMove = enabled) }
+                    }
+                )
+
+                SettingToggleRow(
+                    title = "Floating Overlay Arrow",
+                    subtitle = "Draw your best-move arrow directly over Chess.com, Lichess, and other apps",
+                    checked = settings.floatingOverlayEnabled,
+                    onCheckedChange = { enabled ->
+                        onUpdateSettings { it.copy(floatingOverlayEnabled = enabled) }
+                    }
+                )
+
                 // Recognition Interval
                 SettingSlider(
                     title = "Recognition Interval",
@@ -180,6 +200,36 @@ private fun SettingSlider(
             onValueChange = onValueChange,
             valueRange = valueRange,
             steps = steps
+        )
+    }
+}
+
+@Composable
+private fun SettingToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(text = title, style = MaterialTheme.typography.labelLarge)
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange
         )
     }
 }
