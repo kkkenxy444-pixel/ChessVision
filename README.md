@@ -6,10 +6,11 @@ ChessVision is an offline Android chess analysis and floating overlay assistant 
 
 - **Floating Overlay Assistant (`overlay/` & `runtime/`)**:
   - **Draggable Floating Bubble**: Stays above other chess apps (Chess.com, Lichess, etc.) with a turn-indicator badge (`White` / `Black`).
+  - **Continuous Automatic Mode (`AutoOverlayCoordinator`)**: Watches the detected board region via visual fingerprinting and automatically re-analyzes whenever the board changes — showing only your side's best moves continuously (even right after you move while waiting for the opponent, with safe check-position handling and without showing opponent move predictions).
   - **Tap-to-Analyze Flow**: Hides existing arrows, waits 2 display frames for a clean capture, grabs the latest `MediaProjection` frame, runs offline board recognition, validates the position, and evaluates with Stockfish (`MultiPV 3`).
   - **Ranked MultiPV Arrows (`MoveArrowsOverlayView`)**: Draws up to 3 candidate moves directly over the detected board in screen coordinates — **thick blue** (#1 best), **yellow** (#2), and **red** (#3), including L-shaped knight arrows and softmax probability percentage badges (summing to 100%).
   - **Touch-Transparent Arrow Layer**: Uses `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE` so taps on the chessboard pass straight through to the underlying game.
-  - **Long-Press Quick Menu**: Long-press the bubble to flip board orientation (`White Bottom` / `Black Bottom`), toggle active side to move (`White` / `Black`, persisted in `AppSettings`), clear arrows, or close the overlay.
+  - **Long-Press Quick Menu**: Long-press the bubble to toggle automatic mode, flip board orientation (`White Bottom` / `Black Bottom`), toggle active side to move (`Auto` / `White` / `Black`, persisted in `AppSettings`), clear arrows, or close the overlay.
 - **Local Stockfish 19 Engine (`engine/`)**:
   - Bundles **Stockfish 19** (`sf_19`) locally on-device for `arm64-v8a` via UCI (`app/src/main/jniLibs/arm64-v8a/libstockfish.so`, downloaded and SHA-256 verified during Gradle `preBuild`).
   - Supports `MultiPV` parsing (`depth`, `score cp/mate`, `pv`) and softmax probability scoring across candidate moves.
