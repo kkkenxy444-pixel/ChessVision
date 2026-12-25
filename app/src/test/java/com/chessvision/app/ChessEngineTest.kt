@@ -10,8 +10,8 @@ import com.chessvision.app.recognition.BoardCorners
 import com.chessvision.app.recognition.RecognitionIssue
 import com.chessvision.app.recognition.RecognitionResult
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -104,7 +104,7 @@ class ChessEngineTest {
               case "${'$'}line" in
                 uci) echo "uciok" ;;
                 isready) echo "readyok" ;;
-                go*) echo "info depth 1 score cp 10 pv e2e4" ;;
+                go*) echo "info depth 4 score cp 10 pv e2e4" ;;
                 stop) echo "bestmove e2e4" ;;
                 quit) exit 0 ;;
               esac
@@ -116,10 +116,15 @@ class ChessEngineTest {
         val engine = ChessEngine(slowScript)
         assertTrue(engine.initialize().isSuccess)
 
+        val searchStarted = CompletableDeferred<Unit>()
         val job = async {
-            engine.analyze(FenPosition.STARTING_POSITION.value, depth = 10)
+            engine.analyze(
+                fen = FenPosition.STARTING_POSITION.value,
+                depth = 10,
+                onProgress = { searchStarted.complete(Unit) }
+            )
         }
-        delay(100)
+        searchStarted.await()
         engine.stop()
 
         val result = job.await()
@@ -192,7 +197,7 @@ class ChessEngineTest {
                 go*)
                   case "${'$'}last_pos" in
                     *r1bqkbnr*)
-                      echo "info depth 1 score cp 10 pv e2e4"
+                      echo "info depth 4 score cp 10 pv e2e4"
                       ;;
                     *)
                       echo "info depth 8 score cp 42 pv d2d4 d7d5"
@@ -211,10 +216,16 @@ class ChessEngineTest {
         val engine = ChessEngine(script)
         assertTrue(engine.initialize().isSuccess)
 
+        val searchStarted = CompletableDeferred<Unit>()
         val job = async {
-            engine.analyze(FenPosition.SAMPLE_ANALYSIS_POSITION.value, depth = 8)
+            engine.analyze(
+                fen = FenPosition.SAMPLE_ANALYSIS_POSITION.value,
+                depth = 8,
+                onProgress = { searchStarted.complete(Unit) }
+            )
         }
-        delay(100)
+        // Wait until analyze() is definitely blocked inside readLine() waiting for bestmove.
+        searchStarted.await()
         job.cancel()
         try {
             job.await()

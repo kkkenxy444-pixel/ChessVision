@@ -7,14 +7,17 @@ import com.chessvision.app.core.FenPosition
 import com.chessvision.app.recognition.RecognitionResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -293,12 +296,20 @@ class ChessEngine(
             try {
                 val result = coroutineScope {
                     var timedOut = false
-                    val callerJob = coroutineContext.job
-                    val completionHandle = callerJob.invokeOnCompletion { cause ->
-                        if (cause != null && isProcessAlive()) {
-                            runCatching { sendLine("stop") }
+                    var finishedNormally = false
+
+                    // Fires immediately when the coroutine enters the CANCELLING state so a
+                    // blocking readLine() is unblocked right away by sending UCI "stop".
+                    val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            if (!finishedNormally && isProcessAlive()) {
+                                runCatching { sendLine("stop") }
+                            }
                         }
                     }
+
                     val timeoutWatchdog = launch {
                         delay(timeoutMs)
                         timedOut = true
@@ -313,6 +324,7 @@ class ChessEngine(
                     }
 
                     try {
+                        currentCoroutineContext().ensureActive()
                         sendLine("position fen ${position.value}")
                         sendLine("go depth $depth")
 
@@ -325,20 +337,27 @@ class ChessEngine(
 
                         val currentReader = reader ?: throw IOException("Engine reader is closed.")
                         while (true) {
+                            currentCoroutineContext().ensureActive()
                             val line = try {
                                 currentReader.readLine()
                             } catch (ioe: IOException) {
+                                currentCoroutineContext().ensureActive()
                                 if (timedOut) {
                                     throw IOException("Stockfish analysis timed out after ${timeoutMs}ms.", ioe)
                                 }
                                 throw ioe
-                            } ?: throw IOException(
-                                if (timedOut) {
-                                    "Stockfish analysis timed out after ${timeoutMs}ms."
-                                } else {
-                                    "Stockfish process terminated unexpectedly."
-                                }
-                            )
+                            } ?: run {
+                                currentCoroutineContext().ensureActive()
+                                throw IOException(
+                                    if (timedOut) {
+                                        "Stockfish analysis timed out after ${timeoutMs}ms."
+                                    } else {
+                                        "Stockfish process terminated unexpectedly."
+                                    }
+                                )
+                            }
+
+                            currentCoroutineContext().ensureActive()
 
                             UciOutputParser.parseInfo(line)?.let { info ->
                                 if (info.depth >= latestDepth) {
@@ -373,6 +392,7 @@ class ChessEngine(
                                 if (timedOut) {
                                     throw IOException("Stockfish analysis timed out after ${timeoutMs}ms.")
                                 }
+                                finishedNormally = true
                                 return@coroutineScope EngineAnalysis(
                                     bestMove = bestMove.first,
                                     ponderMove = bestMove.second,
@@ -386,8 +406,9 @@ class ChessEngine(
                         @Suppress("UNREACHABLE_CODE")
                         error("Unreachable")
                     } finally {
+                        finishedNormally = true
                         timeoutWatchdog.cancel()
-                        completionHandle.dispose()
+                        cancelWatcher.cancel()
                     }
                 }
                 Result.success(result)
@@ -395,11 +416,22 @@ class ChessEngine(
                 withContext(NonCancellable) {
                     if (isProcessAlive()) {
                         runCatching { sendLine("stop") }
-                        // Verify stdout is cleanly synchronized before releasing commandMutex.
+                        // Verify stdout is cleanly synchronized before releasing commandMutex,
+                        // with a process-killing watchdog so a hung engine can never stall readLine().
                         val drained = runCatching {
-                            withTimeout(STOP_GRACE_MS) {
-                                sendLine("isready")
-                                readUntilPrefix("readyok")
+                            coroutineScope {
+                                val drainWatchdog = launch {
+                                    delay(STOP_GRACE_MS)
+                                    if (isProcessAlive()) {
+                                        cleanupProcessLocked()
+                                    }
+                                }
+                                try {
+                                    sendLine("isready")
+                                    readUntilPrefix("readyok")
+                                } finally {
+                                    drainWatchdog.cancel()
+                                }
                             }
                         }.isSuccess
                         if (!drained) {
