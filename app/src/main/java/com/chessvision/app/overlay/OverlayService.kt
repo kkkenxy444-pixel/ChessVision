@@ -31,6 +31,7 @@ import com.chessvision.app.capture.CapturedFrame
 import com.chessvision.app.core.AppSettings
 import com.chessvision.app.core.AppSettingsRepository
 import com.chessvision.app.core.BoardOrientation
+import com.chessvision.app.core.ChessAttackDetector
 import com.chessvision.app.core.FenPosition
 import com.chessvision.app.core.OrientationMode
 import com.chessvision.app.core.TurnMode
@@ -802,11 +803,22 @@ class OverlayService : Service() {
             }
 
             val (screenW, screenH) = currentScreenSize()
-            val progressGate = ProgressiveArrowGate(minDepth = OVERLAY_PROGRESSIVE_MIN_DEPTH)
+            val opponentInCheck = ChessAttackDetector.isKingInCheck(
+                squares = validRec.squares,
+                kingSide = ChessAttackDetector.opponent(validRec.fen.sideToMove)
+            )
+            val progressGate = ProgressiveArrowGate(
+                minDepth = OVERLAY_PROGRESSIVE_MIN_DEPTH,
+                requiredCandidates = if (opponentInCheck) {
+                    1
+                } else {
+                    MoveArrowsOverlayView.MAX_VISIBLE_CANDIDATES
+                }
+            )
             var finalApplied = false
 
             val engineSearchStartMs = SystemClock.elapsedRealtime()
-            val analysisResult = runtime.chessEngine.analyze(
+            val analysisResult = runtime.chessEngine.analyzeForPlayerSide(
                 recognition = validRec,
                 depth = settings.engineDepth,
                 multiPv = ChessEngine.OVERLAY_MULTI_PV,

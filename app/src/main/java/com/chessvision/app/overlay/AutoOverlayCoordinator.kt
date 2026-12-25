@@ -40,10 +40,10 @@ enum class AutoRejectionAction {
 }
 
 /**
- * Turn-aware state machine for Automatic Overlay Mode (Option A):
- * - Automatically analyzes on initial board detection and whenever the opponent completes a move.
- * - Detects when our own side just moved, clears arrows, and enters a waiting state until the
- *   opponent responds (or the user takes back their move / starts a new game / taps manually).
+ * Continuous automatic state machine for Automatic Overlay Mode:
+ * - Automatically analyzes on initial board detection and on EVERY valid board change
+ *   (both after our own move and after the opponent's move), keeping best-move arrows
+ *   for our side continuously visible while waiting for the opponent.
  * - Deduplicates identical positions so Stockfish never re-runs on clock ticks or highlights.
  * - Filters out mid-drag glitches and brief promotion popups without losing move history.
  */
@@ -103,10 +103,10 @@ class AutoOverlayCoordinator(
             BoardTransitionKind.UNCHANGED -> {
                 lastConfirmedOrientation = recognition.orientation
                 lastConfirmedSideToMove = mySide
-                when {
-                    isWaitingForOpponent -> AutoOverlayAction.WaitForOpponent(recognition)
-                    hasDisplayedArrowsForCurrentPosition -> AutoOverlayAction.KeepExisting
-                    else -> AutoOverlayAction.Analyze(recognition)
+                if (hasDisplayedArrowsForCurrentPosition) {
+                    AutoOverlayAction.KeepExisting
+                } else {
+                    AutoOverlayAction.Analyze(recognition)
                 }
             }
 
@@ -119,53 +119,21 @@ class AutoOverlayCoordinator(
                 lastConfirmedSquares = recognition.squares
                 lastConfirmedOrientation = recognition.orientation
                 lastConfirmedSideToMove = mySide
-                decideForInitialOrReset(recognition, mySide, turnMode)
+                isWaitingForOpponent = false
+                hasDisplayedArrowsForCurrentPosition = false
+                AutoOverlayAction.Analyze(recognition)
             }
 
             BoardTransitionKind.WHITE_MOVED,
-            BoardTransitionKind.BLACK_MOVED -> {
-                val mover = if (transition == BoardTransitionKind.WHITE_MOVED) {
-                    FenPosition.Side.WHITE
-                } else {
-                    FenPosition.Side.BLACK
-                }
-
-                // Detect takeback/undo of our own move while waiting for opponent.
-                if (isWaitingForOpponent &&
-                    previousConfirmedSquares != null &&
-                    recognition.squares == previousConfirmedSquares
-                ) {
-                    previousConfirmedSquares = null
-                    lastConfirmedSquares = recognition.squares
-                    lastConfirmedOrientation = recognition.orientation
-                    lastConfirmedSideToMove = mySide
-                    isWaitingForOpponent = false
-                    hasDisplayedArrowsForCurrentPosition = false
-                    return AutoOverlayAction.Analyze(recognition)
-                }
-
-                previousConfirmedSquares = lastConfirmedSquares
-                lastConfirmedSquares = recognition.squares
-                lastConfirmedOrientation = recognition.orientation
-                lastConfirmedSideToMove = mySide
-
-                if (mover == mySide) {
-                    isWaitingForOpponent = true
-                    hasDisplayedArrowsForCurrentPosition = false
-                    AutoOverlayAction.WaitForOpponent(recognition)
-                } else {
-                    isWaitingForOpponent = false
-                    hasDisplayedArrowsForCurrentPosition = false
-                    AutoOverlayAction.Analyze(recognition)
-                }
-            }
-
+            BoardTransitionKind.BLACK_MOVED,
             BoardTransitionKind.MULTI_MOVE_OR_RESET -> {
                 previousConfirmedSquares = lastConfirmedSquares
                 lastConfirmedSquares = recognition.squares
                 lastConfirmedOrientation = recognition.orientation
                 lastConfirmedSideToMove = mySide
-                decideForInitialOrReset(recognition, mySide, turnMode)
+                isWaitingForOpponent = false
+                hasDisplayedArrowsForCurrentPosition = false
+                AutoOverlayAction.Analyze(recognition)
             }
         }
     }
@@ -218,7 +186,7 @@ class AutoOverlayCoordinator(
     }
 
     /**
-     * Clears waiting state when the user explicitly taps the bubble to force analysis.
+     * Clears state when the user explicitly taps the bubble to force analysis.
      */
     fun onManualTapStarted() {
         isWaitingForOpponent = false
@@ -237,27 +205,6 @@ class AutoOverlayCoordinator(
         hasDisplayedArrowsForCurrentPosition = false
         boardAbsentSinceMs = null
         consecutiveRejects = 0
-    }
-
-    private fun decideForInitialOrReset(
-        recognition: RecognitionResult,
-        mySide: FenPosition.Side,
-        turnMode: TurnMode
-    ): AutoOverlayAction {
-        val isStartingPositionAsAutoBlack =
-            turnMode == TurnMode.AUTO &&
-                mySide == FenPosition.Side.BLACK &&
-                recognition.placement == FenPosition.STARTING_POSITION.placement
-
-        return if (isStartingPositionAsAutoBlack) {
-            isWaitingForOpponent = true
-            hasDisplayedArrowsForCurrentPosition = false
-            AutoOverlayAction.WaitForOpponent(recognition)
-        } else {
-            isWaitingForOpponent = false
-            hasDisplayedArrowsForCurrentPosition = false
-            AutoOverlayAction.Analyze(recognition)
-        }
     }
 
     companion object {

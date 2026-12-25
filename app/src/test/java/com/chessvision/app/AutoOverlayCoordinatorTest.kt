@@ -42,7 +42,7 @@ class AutoOverlayCoordinatorTest {
     }
 
     @Test
-    fun `full White game loop analyzes on our turn and waits while opponent thinks`() {
+    fun `full White game loop continuously analyzes after our move and after opponent move`() {
         val coordinator = AutoOverlayCoordinator()
 
         val start = recognition("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
@@ -59,23 +59,24 @@ class AutoOverlayCoordinatorTest {
         val a2 = coordinator.onValidRecognition(start, TurnMode.AUTO, nowMs = 2_000L)
         assertEquals(AutoOverlayAction.KeepExisting, a2)
 
-        // White plays e2-e4 -> WaitForOpponent (clear arrows)
+        // White plays e2-e4 -> Analyze immediately for White so arrows remain visible while Black thinks!
         val a3 = coordinator.onValidRecognition(afterE4, TurnMode.AUTO, nowMs = 3_000L)
-        assertTrue(a3 is AutoOverlayAction.WaitForOpponent)
-        assertTrue(coordinator.isWaitingForOpponent)
+        assertTrue(a3 is AutoOverlayAction.Analyze)
+        assertFalse(coordinator.isWaitingForOpponent)
+        coordinator.markAnalysisDisplayed(afterE4)
 
-        // Identical frame while Black thinks -> still WaitForOpponent
+        // Identical frame while Black thinks -> KeepExisting (keeps arrows without re-running Stockfish)
         val a4 = coordinator.onValidRecognition(afterE4, TurnMode.AUTO, nowMs = 4_000L)
-        assertTrue(a4 is AutoOverlayAction.WaitForOpponent)
+        assertEquals(AutoOverlayAction.KeepExisting, a4)
 
-        // Black replies e7-e5 -> Analyze immediately for White!
+        // Black replies e7-e5 -> Analyze immediately for White on the updated position!
         val a5 = coordinator.onValidRecognition(afterE4E5, TurnMode.AUTO, nowMs = 5_000L)
         assertTrue(a5 is AutoOverlayAction.Analyze)
         assertFalse(coordinator.isWaitingForOpponent)
     }
 
     @Test
-    fun `playing Black in AUTO turn waits at starting position until White plays move 1`() {
+    fun `playing Black in AUTO turn continuously analyzes at start and after every move`() {
         val coordinator = AutoOverlayCoordinator()
 
         val startBlack = recognition(
@@ -91,10 +92,11 @@ class AutoOverlayCoordinatorTest {
             orientation = BoardOrientation.BLACK_BOTTOM
         )
 
-        // Starting position as Black -> wait for White's move 1
+        // Starting position as Black -> Analyze immediately for Black
         val a1 = coordinator.onValidRecognition(startBlack, TurnMode.AUTO, nowMs = 1_000L)
-        assertTrue(a1 is AutoOverlayAction.WaitForOpponent)
-        assertTrue(coordinator.isWaitingForOpponent)
+        assertTrue(a1 is AutoOverlayAction.Analyze)
+        assertFalse(coordinator.isWaitingForOpponent)
+        coordinator.markAnalysisDisplayed(startBlack)
 
         // White plays 1. e4 -> analyze for Black!
         val a2 = coordinator.onValidRecognition(afterWhiteE4, TurnMode.AUTO, nowMs = 2_000L)
@@ -102,14 +104,14 @@ class AutoOverlayCoordinatorTest {
         coordinator.markAnalysisDisplayed(afterWhiteE4)
         assertFalse(coordinator.isWaitingForOpponent)
 
-        // Black plays 1... e5 -> wait for White's move 2
+        // Black plays 1... e5 -> still analyzes continuously for Black while waiting for White's move 2
         val a3 = coordinator.onValidRecognition(afterBlackE5, TurnMode.AUTO, nowMs = 3_000L)
-        assertTrue(a3 is AutoOverlayAction.WaitForOpponent)
-        assertTrue(coordinator.isWaitingForOpponent)
+        assertTrue(a3 is AutoOverlayAction.Analyze)
+        assertFalse(coordinator.isWaitingForOpponent)
     }
 
     @Test
-    fun `fast premove where both sides moved immediately analyzes instead of getting stuck`() {
+    fun `fast premove where both sides moved immediately analyzes`() {
         val coordinator = AutoOverlayCoordinator()
         val start = recognition("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
         val afterE4E5 = recognition("rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2")
@@ -141,14 +143,14 @@ class AutoOverlayCoordinatorTest {
             coordinator.onValidRecognition(midDrag, TurnMode.AUTO, nowMs = 1_500L)
         )
 
-        // Pawn lands on e4 -> still compared against start, cleanly detects White moved!
+        // Pawn lands on e4 -> triggers continuous Analyze for White
         val afterDrop = coordinator.onValidRecognition(afterE4, TurnMode.AUTO, nowMs = 2_000L)
-        assertTrue(afterDrop is AutoOverlayAction.WaitForOpponent)
-        assertTrue(coordinator.isWaitingForOpponent)
+        assertTrue(afterDrop is AutoOverlayAction.Analyze)
+        assertFalse(coordinator.isWaitingForOpponent)
     }
 
     @Test
-    fun `takeback while waiting for opponent resumes analysis`() {
+    fun `takeback immediately re-analyzes reverted position`() {
         val coordinator = AutoOverlayCoordinator()
         val start = recognition("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
         val afterE4 = recognition("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1")
@@ -156,11 +158,12 @@ class AutoOverlayCoordinatorTest {
         coordinator.onValidRecognition(start, TurnMode.AUTO, nowMs = 1_000L)
         coordinator.markAnalysisDisplayed(start)
 
-        // White plays e2-e4 -> waits for Black
+        // White plays e2-e4 -> Analyze
         assertTrue(
             coordinator.onValidRecognition(afterE4, TurnMode.AUTO, nowMs = 2_000L)
-                is AutoOverlayAction.WaitForOpponent
+                is AutoOverlayAction.Analyze
         )
+        coordinator.markAnalysisDisplayed(afterE4)
 
         // User undoes e2-e4 -> board reverts to start -> Analyze immediately!
         val undoAction = coordinator.onValidRecognition(start, TurnMode.AUTO, nowMs = 3_000L)
@@ -182,9 +185,9 @@ class AutoOverlayCoordinatorTest {
         assertEquals(AutoRejectionAction.CLEAR_ARROWS_KEEP_HISTORY, reject)
         assertNull(coordinator.lastConfirmedCorners)
 
-        // Board returns 2 seconds later with promoted queen -> knows White just moved!
+        // Board returns 2 seconds later with promoted queen -> Analyze continuously!
         val afterDialog = coordinator.onValidRecognition(afterPromo, TurnMode.AUTO, nowMs = 4_000L)
-        assertTrue(afterDialog is AutoOverlayAction.WaitForOpponent)
+        assertTrue(afterDialog is AutoOverlayAction.Analyze)
 
         // Now user leaves chess app for 12 seconds -> history expires cleanly
         val r1 = coordinator.onRejectedRecognition(boardDetected = false, nowMs = 5_000L)
@@ -217,7 +220,7 @@ class AutoOverlayCoordinatorTest {
     }
 
     @Test
-    fun `orientation change resets history and manual tap breaks out of waiting state`() {
+    fun `orientation change resets history cleanly and manual tap forces re-analysis`() {
         val coordinator = AutoOverlayCoordinator()
         val startWhite = recognition(
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -232,13 +235,20 @@ class AutoOverlayCoordinatorTest {
         coordinator.markAnalysisDisplayed(startWhite)
         assertTrue(
             coordinator.onValidRecognition(afterE4White, TurnMode.AUTO, nowMs = 2_000L)
-                is AutoOverlayAction.WaitForOpponent
+                is AutoOverlayAction.Analyze
         )
-        assertTrue(coordinator.isWaitingForOpponent)
+        coordinator.markAnalysisDisplayed(afterE4White)
+        assertEquals(
+            AutoOverlayAction.KeepExisting,
+            coordinator.onValidRecognition(afterE4White, TurnMode.AUTO, nowMs = 2_500L)
+        )
 
-        // Manual tap forces out of waiting state
+        // Manual tap forces re-analysis even on unchanged board
         coordinator.onManualTapStarted()
-        assertFalse(coordinator.isWaitingForOpponent)
+        assertTrue(
+            coordinator.onValidRecognition(afterE4White, TurnMode.AUTO, nowMs = 3_000L)
+                is AutoOverlayAction.Analyze
+        )
         coordinator.markAnalysisDisplayed(afterE4White)
 
         // New game as Black (flipped orientation) resets history cleanly

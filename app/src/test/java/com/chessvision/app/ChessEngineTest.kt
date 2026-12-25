@@ -591,4 +591,116 @@ class ChessEngineTest {
 
         engine.close()
     }
+
+    @Test
+    fun `analyzeForPlayerSide evaluates player side directly after player moves when opponent is not in check`() = runTest {
+        val script = tempFolder.newFile("player_side_v3_stockfish.sh")
+        script.writeText(
+            """
+            #!/bin/sh
+            last_pos=""
+            while IFS= read -r line; do
+              case "${'$'}line" in
+                uci) echo "uciok" ;;
+                isready) echo "readyok" ;;
+                position*) last_pos="${'$'}line" ;;
+                go*)
+                  case "${'$'}last_pos" in
+                    *" w "*)
+                      echo "info depth 8 multipv 1 score cp 120 pv g1f3 d7d5"
+                      echo "info depth 8 multipv 2 score cp 95 pv d2d4 d7d5"
+                      echo "bestmove g1f3 ponder d7d5"
+                      ;;
+                    *" b "*)
+                      echo "info depth 8 multipv 1 score cp -120 pv e7e5 g1f3"
+                      echo "bestmove e7e5 ponder g1f3"
+                      ;;
+                  esac
+                  ;;
+                quit) exit 0 ;;
+              esac
+            done
+            """.trimIndent() + "\n"
+        )
+        script.setExecutable(true)
+
+        val engine = ChessEngine(script)
+        assertTrue(engine.initialize(threads = 2, multiPv = 2).isSuccess)
+
+        val afterWhiteE4 = FenPosition("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
+        val res = engine.analyzeForPlayerSide(
+            position = afterWhiteE4,
+            playerSide = FenPosition.Side.WHITE,
+            depth = 8,
+            multiPv = 2
+        )
+
+        assertTrue(res.isSuccess)
+        val analysis = res.getOrThrow()
+        assertEquals("g1f3", analysis.bestMove)
+        assertEquals(FenPosition.Side.WHITE, analysis.sideToMove)
+        assertEquals(2, analysis.candidates.size)
+        assertEquals("g1f3", analysis.candidates[0].move.uci)
+        assertEquals("d2d4", analysis.candidates[1].move.uci)
+
+        engine.close()
+    }
+
+    @Test
+    fun `analyzeForPlayerSide projects only player follow-up candidates when player just delivered check`() = runTest {
+        val script = tempFolder.newFile("check_fallback_v3_stockfish.sh")
+        script.writeText(
+            """
+            #!/bin/sh
+            last_pos=""
+            while IFS= read -r line; do
+              case "${'$'}line" in
+                uci) echo "uciok" ;;
+                isready) echo "readyok" ;;
+                position*) last_pos="${'$'}line" ;;
+                go*)
+                  case "${'$'}last_pos" in
+                    *" b "*)
+                      echo "info depth 8 multipv 1 score cp -240 pv g7g6 h5e5 d8e7"
+                      echo "info depth 8 multipv 2 score cp -310 pv e8e7 h5e5 e7f7"
+                      echo "info depth 8 multipv 3 score cp -450 pv e8d8 h5h4 g8f6"
+                      echo "bestmove g7g6 ponder h5e5"
+                      ;;
+                    *)
+                      echo "bestmove (none)"
+                      ;;
+                  esac
+                  ;;
+                quit) exit 0 ;;
+              esac
+            done
+            """.trimIndent() + "\n"
+        )
+        script.setExecutable(true)
+
+        val engine = ChessEngine(script)
+        assertTrue(engine.initialize(threads = 2, multiPv = 3).isSuccess)
+
+        val whiteGaveCheck = FenPosition("rnbqkbnr/ppppp1pp/8/7Q/4P3/8/PPPP1PPP/RNB1KBNR w KQkq - 0 1")
+        val progressMoves = mutableListOf<List<String>>()
+        val res = engine.analyzeForPlayerSide(
+            position = whiteGaveCheck,
+            playerSide = FenPosition.Side.WHITE,
+            depth = 8,
+            multiPv = 3,
+            onProgress = { cands, _ -> progressMoves.add(cands.map { it.move.uci }) }
+        )
+
+        assertTrue(res.isSuccess)
+        val analysis = res.getOrThrow()
+        assertEquals("h5e5", analysis.bestMove)
+        assertEquals(FenPosition.Side.WHITE, analysis.sideToMove)
+        assertEquals(EvaluationScore.Centipawns(240), analysis.score)
+        // Must NEVER include opponent moves g7g6 or e8e7; deduplicates shared follow-up h5e5
+        assertEquals(listOf("h5e5", "h5h4"), analysis.candidates.map { it.move.uci })
+        assertEquals(100, analysis.candidates.sumOf { it.percentage })
+        assertEquals(listOf(listOf("h5e5", "h5h4")), progressMoves)
+
+        engine.close()
+    }
 }

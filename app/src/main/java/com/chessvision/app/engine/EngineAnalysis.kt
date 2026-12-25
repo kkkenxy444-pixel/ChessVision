@@ -13,18 +13,24 @@ sealed interface EvaluationScore {
 
     fun format(): String
 
+    fun negate(): EvaluationScore
+
     data class Centipawns(val value: Int) : EvaluationScore {
         override fun format(): String {
             val pawns = value / 100.0
             val sign = if (value > 0) "+" else ""
             return String.format(Locale.US, "%s%.2f", sign, pawns)
         }
+
+        override fun negate(): EvaluationScore = Centipawns(-value)
     }
 
     data class Mate(val moves: Int) : EvaluationScore {
         override fun format(): String {
             return if (moves > 0) "M$moves" else "-M${-moves}"
         }
+
+        override fun negate(): EvaluationScore = Mate(-moves)
     }
 }
 

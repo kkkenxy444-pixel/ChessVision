@@ -1,6 +1,8 @@
 package com.chessvision.app.engine
 
 import android.content.Context
+import com.chessvision.app.core.ChessAttackDetector
+import com.chessvision.app.core.FenComposer
 import com.chessvision.app.core.FenPosition
 import com.chessvision.app.recognition.RecognitionResult
 import kotlinx.coroutines.CancellationException
@@ -289,6 +291,104 @@ class ChessEngine(
             )
         }
         return analyze(recognition.fen.value, depth, timeoutMs, multiPv, moveTimeMs, onProgress)
+    }
+
+    /**
+     * Continuously analyzes [recognition] specifically for `recognition.fen.sideToMove`, always
+     * returning only that side's best moves and never exposing opponent move suggestions.
+     */
+    suspend fun analyzeForPlayerSide(
+        recognition: RecognitionResult,
+        depth: Int = DEFAULT_ANALYSIS_DEPTH,
+        timeoutMs: Long = DEFAULT_ANALYSIS_TIMEOUT_MS,
+        allowUnreliable: Boolean = false,
+        multiPv: Int = configuredMultiPv,
+        moveTimeMs: Long? = DEFAULT_ANALYSIS_MOVETIME_MS,
+        onProgress: ((candidates: List<MoveCandidate>, depth: Int) -> Unit)? = null
+    ): Result<EngineAnalysis> {
+        if (!recognition.plausible) {
+            return Result.failure(
+                IllegalArgumentException(
+                    "Recognized position is not plausible for engine analysis: ${recognition.validationIssues}"
+                )
+            )
+        }
+        if (!recognition.reliable && !allowUnreliable) {
+            return Result.failure(
+                IllegalStateException(
+                    "Recognized position requires review before analysis: ${recognition.validationIssues}"
+                )
+            )
+        }
+        return analyzeForPlayerSide(
+            position = recognition.fen,
+            playerSide = recognition.fen.sideToMove,
+            depth = depth,
+            timeoutMs = timeoutMs,
+            multiPv = multiPv,
+            moveTimeMs = moveTimeMs,
+            onProgress = onProgress
+        )
+    }
+
+    /**
+     * Continuously analyzes [position] specifically for [playerSide], always returning only
+     * [playerSide]'s best move candidates and never exposing opponent best-move suggestions.
+     *
+     * When the opponent's king is not in check, Stockfish evaluates [position] directly with
+     * [playerSide] to move (so arrows remain available even right after [playerSide] moved).
+     * When [playerSide] has just delivered check (making [playerSide]-to-move illegal in UCI),
+     * Stockfish evaluates internally from the opponent's forced reply and projects only
+     * [playerSide]'s follow-up move(s) (`pv[1]`) with perspective-adjusted scores.
+     */
+    suspend fun analyzeForPlayerSide(
+        position: FenPosition,
+        playerSide: FenPosition.Side,
+        depth: Int = DEFAULT_ANALYSIS_DEPTH,
+        timeoutMs: Long = DEFAULT_ANALYSIS_TIMEOUT_MS,
+        multiPv: Int = configuredMultiPv,
+        moveTimeMs: Long? = DEFAULT_ANALYSIS_MOVETIME_MS,
+        onProgress: ((candidates: List<MoveCandidate>, depth: Int) -> Unit)? = null
+    ): Result<EngineAnalysis> {
+        val opponentSide = ChessAttackDetector.opponent(playerSide)
+        val opponentInCheck = ChessAttackDetector.isKingInCheck(position.squares, opponentSide)
+        if (!opponentInCheck) {
+            val playerFen = if (position.sideToMove == playerSide) {
+                position
+            } else {
+                FenComposer.composeFen(position.placement, playerSide)
+            }
+            return analyze(
+                fen = playerFen.value,
+                depth = depth,
+                timeoutMs = timeoutMs,
+                multiPv = multiPv,
+                moveTimeMs = moveTimeMs,
+                onProgress = onProgress
+            )
+        }
+
+        // Opponent king is in check: UCI requires opponent to move first; extract only playerSide's follow-up.
+        val opponentFen = if (position.sideToMove == opponentSide) {
+            position
+        } else {
+            FenComposer.composeFen(position.placement, opponentSide)
+        }
+        return analyze(
+            fen = opponentFen.value,
+            depth = depth,
+            timeoutMs = timeoutMs,
+            multiPv = multiPv,
+            moveTimeMs = moveTimeMs,
+            onProgress = onProgress?.let { callback ->
+                { rawCandidates, progressDepth ->
+                    val projected = projectOpponentCheckCandidates(rawCandidates)
+                    if (projected.isNotEmpty()) {
+                        callback(projected, progressDepth)
+                    }
+                }
+            }
+        ).map { raw -> projectOpponentCheckAnalysis(raw, playerSide) }
     }
 
     /**
@@ -713,6 +813,74 @@ class ChessEngine(
         }
     }
 
+    private fun projectOpponentCheckCandidates(
+        opponentCandidates: List<MoveCandidate>
+    ): List<MoveCandidate> {
+        val uniqueByMove = LinkedHashMap<String, MoveCandidate>()
+        for (candidate in opponentCandidates) {
+            val followUpUci = candidate.pv.getOrNull(1) ?: continue
+            val followUpMove = UciMove.parse(followUpUci) ?: continue
+            uniqueByMove.putIfAbsent(
+                followUpMove.uci,
+                MoveCandidate(
+                    move = followUpMove,
+                    score = candidate.score?.negate(),
+                    depth = candidate.depth,
+                    pv = candidate.pv.drop(1),
+                    percentage = 0,
+                    multipv = 1
+                )
+            )
+        }
+        val list = uniqueByMove.values.toList()
+        if (list.isEmpty()) return emptyList()
+        val percentages = CandidateProbabilityCalculator.computePercentages(list.map { it.score })
+        return list.mapIndexed { index, item ->
+            item.copy(
+                percentage = percentages[index],
+                multipv = index + 1
+            )
+        }
+    }
+
+    private fun projectOpponentCheckAnalysis(
+        opponentAnalysis: EngineAnalysis,
+        playerSide: FenPosition.Side
+    ): EngineAnalysis {
+        var projectedCandidates = projectOpponentCheckCandidates(opponentAnalysis.candidates)
+        if (projectedCandidates.isEmpty()) {
+            val fallbackUci = opponentAnalysis.pv.getOrNull(1) ?: opponentAnalysis.ponderMove
+            val parsedFallback = fallbackUci?.let(UciMove::parse)
+            if (parsedFallback != null) {
+                val followUpPv = if (opponentAnalysis.pv.size > 1) {
+                    opponentAnalysis.pv.drop(1)
+                } else {
+                    listOf(parsedFallback.uci)
+                }
+                projectedCandidates = listOf(
+                    MoveCandidate(
+                        move = parsedFallback,
+                        score = opponentAnalysis.score?.negate(),
+                        depth = opponentAnalysis.depth,
+                        pv = followUpPv,
+                        percentage = 100,
+                        multipv = 1
+                    )
+                )
+            }
+        }
+        val top = projectedCandidates.firstOrNull()
+        return EngineAnalysis(
+            bestMove = top?.move?.uci ?: NO_MOVE,
+            ponderMove = top?.pv?.getOrNull(1),
+            depth = top?.depth ?: opponentAnalysis.depth,
+            score = top?.score ?: opponentAnalysis.score?.negate(),
+            pv = top?.pv ?: emptyList(),
+            sideToMove = playerSide,
+            candidates = projectedCandidates
+        )
+    }
+
     companion object {
         const val STOCKFISH_LIB_NAME = "libstockfish.so"
         const val DEFAULT_ANALYSIS_DEPTH = 14
@@ -729,6 +897,7 @@ class ChessEngine(
         const val DEFAULT_INIT_TIMEOUT_MS = 10_000L
         const val DEFAULT_READY_TIMEOUT_MS = 5_000L
         const val DEFAULT_ANALYSIS_TIMEOUT_MS = 30_000L
+        const val NO_MOVE = "(none)"
         private const val STOCKFISH_DEFAULT_THREADS = 1
         private const val STOCKFISH_DEFAULT_HASH_MB = 16
         private const val STOP_GRACE_MS = 1_000L
